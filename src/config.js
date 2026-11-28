@@ -16,7 +16,8 @@ const authDir = path.resolve(__dirname, '../.wwebjs_auth');
 
 module.exports = {
     PORT: parseInt(process.env.PORT || '3001', 10),
-    HOST: process.env.HOST || '0.0.0.0',
+    // Default to localhost only; set HOST=0.0.0.0 to expose on the LAN (API key still required)
+    HOST: process.env.HOST || '127.0.0.1',
     API_KEY: process.env.API_KEY || null,
     
     // Webhooks

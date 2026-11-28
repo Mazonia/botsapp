@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BotsApp — Sign in</title>
+    <style>
+        :root { --bg:#0b1220; --card:#111a2e; --border:#22304d; --text:#e5ecf6; --muted:#8a9bb8; --accent:#22c55e; --danger:#f87171; }
+        * { box-sizing: border-box; }
+        body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text);
+               font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; padding:16px; }
+        form { width:100%; max-width:360px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:28px 24px; }
+        h1 { font-size:1.15rem; margin:0 0 4px; } h1 span { color:var(--accent); }
+        p { color:var(--muted); font-size:.85rem; margin:0 0 20px; line-height:1.4; }
+        label { display:block; font-size:.8rem; color:var(--muted); margin-bottom:6px; }
+        input { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#0d1526; color:var(--text); font-size:.95rem; }
+        input:focus { outline:2px solid var(--accent); outline-offset:1px; }
+        button { width:100%; margin-top:20px; padding:11px; border:0; border-radius:8px; background:var(--accent); color:#06210f; font-weight:600; font-size:.95rem; cursor:pointer; }
+        button:disabled { opacity:.6; cursor:wait; }
+        .error { color:var(--danger); font-size:.85rem; min-height:1.2em; margin-top:12px; }
+        code { background:#0d1526; padding:1px 5px; border-radius:4px; }
+    </style>
+</head>
+<body>
+    <form id="f" autocomplete="on">
+        <h1><span>Bots</span>App Dashboard</h1>
+        <p>Enter your API key. It's the <code>API_KEY</code> in <code>.env</code>, or the key printed on first start and saved in <code>data/.api_key</code>.</p>
+        <label for="k">API key</label>
+        <input id="k" type="password" autocomplete="current-password" required maxlength="256">
+        <button id="b" type="submit">Sign in</button>
+        <div class="error" id="e" role="alert"></div>
+    </form>
+    <script>
+        document.getElementById('f').addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            const b = document.getElementById('b'), e = document.getElementById('e');
+            e.textContent = ''; b.disabled = true;
+            try {
+                const res = await fetch('/api/auth/login', {
+                    method: 'POST', credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                    body: JSON.stringify({ apiKey: document.getElementById('k').value })
+                });
+                if (res.ok) { window.location.href = '/'; return; }
+                const d = await res.json().catch(() => ({}));
+                e.textContent = d.error || 'Sign-in failed';
+            } catch (_) { e.textContent = 'Server unreachable'; }
+            finally { b.disabled = false; }
+        });
+    </script>
+</body>
+</html>

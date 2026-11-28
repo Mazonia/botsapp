@@ -9,7 +9,7 @@ const whatsapp = require('./whatsapp');
 const queue = require('./queue');
 const campaigns = require('./campaigns');
 const apiRoutes = require('./routes/api');
-const authMiddleware = require('./middleware/auth');
+const security = require('./security');
 
 // Crash protection guards
 process.on('uncaughtException', (err) => {
@@ -22,11 +22,9 @@ process.on('unhandledRejection', (reason) => {
 
 const app = express();
 const server = http.createServer(app);
+// Same-origin, authenticated sockets only (the QR code and every message flow through here)
 const io = new Server(server, {
-    cors: {
-        origin: '*',
-        methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']
-    }
+    allowRequest: security.socketAllowRequest
 });
 
 // Broadcast helper for real-time dashboard
@@ -40,13 +38,16 @@ whatsapp.setEventEmitter(emitEvent);
 campaigns.init(whatsapp, queue, emitEvent);
 
 // Global middleware
-app.use(cors());
+security.resolveApiKey(); // generate/print the key on first start if API_KEY is unset
+app.disable('x-powered-by');
+app.use(security.securityHeaders);
+app.use('/api', cors()); // no credentials: cookies are never usable cross-origin
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 // Static frontend dashboard
 app.use(express.static(path.join(__dirname, '../public')));
-app.use('/uploads', express.static(config.UPLOADS_DIR));
+app.use('/uploads', security.requireAuth, express.static(config.UPLOADS_DIR));
 
 // AI / LLM discovery endpoint
 app.get('/llms.txt', (req, res) => {
@@ -54,7 +55,10 @@ app.get('/llms.txt', (req, res) => {
 });
 
 // API Authentication & Routes
-app.use('/api', authMiddleware, apiRoutes);
+const authRouter = express.Router();
+security.mountAuthRoutes(authRouter);
+app.use('/api', authRouter);
+app.use('/api', security.apiAuth, apiRoutes);
 
 // Catch-all route to serve Dashboard SPA
 app.get('*', (req, res, next) => {

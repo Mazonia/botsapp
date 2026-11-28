@@ -45,12 +45,38 @@ initTheme();
 // ===================================================================
 // 2. SOCKET.IO REAL-TIME SUBSCRIPTION
 // ===================================================================
-try {
-    socket = io();
-    setupSocketListeners();
-} catch (e) {
-    console.warn('Socket.io initialization warning:', e);
+// Authenticated fetch: CSRF header on every call, bounce to sign-in when the session ends
+(function installSecureFetch() {
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async function (url, options = {}) {
+        const opts = Object.assign({ credentials: 'same-origin' }, options);
+        opts.headers = Object.assign({ 'X-Requested-With': 'XMLHttpRequest' }, options.headers || {});
+        const res = await nativeFetch(url, opts);
+        if (res.status === 401 && !String(url).includes('/api/auth/')) {
+            window.location.href = '/login.html';
+        }
+        return res;
+    };
+})();
+
+async function logout() {
+    try { await fetch('/api/auth/logout', { method: 'POST' }); } catch (e) { /* ignore */ }
+    window.location.href = '/login.html';
 }
+
+(async function bootSocket() {
+    try {
+        const st = await (await fetch('/api/auth/status')).json();
+        if (!st.authenticated) {
+            window.location.href = '/login.html';
+            return;
+        }
+        socket = io();
+        setupSocketListeners();
+    } catch (e) {
+        console.warn('Socket.io initialization warning:', e);
+    }
+})();
 
 function setupSocketListeners() {
     socket.on('connect', () => {

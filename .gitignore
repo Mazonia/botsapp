@@ -35,3 +35,6 @@ Thumbs.db
 .vscode/
 .playwright-mcp/
 
+
+# Generated API key
+data/.api_key

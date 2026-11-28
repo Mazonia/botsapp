@@ -75,12 +75,13 @@ Security and account safety are core architectural pillars of BotsApp:
 - This directory is strictly excluded from version control via `.gitignore` and must never be committed.
 - All session files remain isolated on the host machine with operating system file access permissions.
 
-### 2. API Key Authentication
-- You can protect all `/api/*` endpoints by configuring `API_KEY` in your `.env` file.
-- When enabled, every incoming request must provide either:
-  - Header: `X-Api-Key: <your_secret_key>`
-  - Header: `Authorization: Bearer <your_secret_key>`
-- Requests without a valid key receive an immediate `401 Unauthorized` response.
+### 2. Mandatory Authentication (API + Dashboard + Live Socket)
+- An API key is **always** required. If `API_KEY` is empty, a strong key is generated on first start, saved to `data/.api_key` (git-ignored) and printed to the console.
+- API clients send either `X-Api-Key: <key>` or `Authorization: Bearer <key>` (the PHP SDK already does this).
+- The dashboard asks for the key once and keeps a signed, `HttpOnly`, `SameSite=Strict` session cookie. State-changing calls also need `X-Requested-With` and a same-origin `Origin`, which blocks CSRF from other websites. Login attempts are rate limited.
+- The Socket.io stream (QR code, incoming messages, logs) only accepts **same-origin, authenticated** connections. Previously any website could connect with CORS `*` and read the WhatsApp login QR code.
+- Uploaded media under `/uploads` requires authentication.
+- The server binds to `127.0.0.1` by default. Set `HOST=0.0.0.0` only when you need LAN/Docker access.
 
 ### 3. Webhook Integrity (HMAC SHA-256 Signatures)
 - To prevent spoofing or man-in-the-middle tampering, outgoing webhook calls can be signed with `WEBHOOK_SECRET`.
@@ -143,6 +144,12 @@ docker-compose up -d
 ```
 
 ---
+
+## Tests
+
+```bash
+npm test
+```
 
 ## API Reference Overview
 
