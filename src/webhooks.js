@@ -57,6 +57,15 @@ class WebhookManager {
     }
 
     addWebhook(url, events = ['all']) {
+        let parsed;
+        try {
+            parsed = new URL(String(url || '').trim());
+        } catch (_) {
+            throw new Error('Invalid webhook URL');
+        }
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+            throw new Error('Webhook URL must use http or https');
+        }
         const id = 'wh_' + Date.now().toString(36);
         const newHook = {
             id,

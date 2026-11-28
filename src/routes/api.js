@@ -661,7 +661,7 @@ router.put('/autoresponder/:id', (req, res) => {
 });
 
 // POST /api/autoresponder/:id/toggle - Toggle rule active state
-router.post('/api/autoresponder/:id/toggle', (req, res) => {
+router.post('/autoresponder/:id/toggle', (req, res) => {
     const rules = responder.getRules();
     const rule = rules.find(r => r.id === req.params.id);
     if (!rule) return res.status(404).json({ success: false, message: 'Rule not found' });
@@ -689,8 +689,12 @@ router.get('/webhooks', (req, res) => {
 router.post('/webhooks', (req, res) => {
     const { url, events } = req.body;
     if (!url) return res.status(400).json({ success: false, message: 'url is required' });
-    const hook = webhooks.addWebhook(url, events);
-    res.json({ success: true, webhook: hook });
+    try {
+        const hook = webhooks.addWebhook(url, events);
+        res.json({ success: true, webhook: hook });
+    } catch (err) {
+        res.status(400).json({ success: false, message: err.message });
+    }
 });
 
 // DELETE /api/webhooks/:id - Remove webhook
