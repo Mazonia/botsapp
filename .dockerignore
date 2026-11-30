@@ -1,0 +1,26 @@
+# Never bake secrets, WhatsApp sessions or local state into the image
+.env
+.env.*
+!.env.example
+.wwebjs_auth/
+.wwebjs_cache/
+data/.api_key
+data/.daily_count.json
+data/.session_start
+data/webhooks.json
+data/campaigns.json
+uploads/*
+!uploads/.gitkeep
+logs/*
+!logs/.gitkeep
+
+node_modules/
+.git/
+.github/
+.playwright-mcp/
+test/
+*.log
+*.pid
+*.vbs
+*.bat
+*.ps1

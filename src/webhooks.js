@@ -23,15 +23,17 @@ class WebhookManager {
         try {
             if (fs.existsSync(webhooksFilePath)) {
                 const data = JSON.parse(fs.readFileSync(webhooksFilePath, 'utf8'));
-                if (Array.isArray(data) && data.length > 0) {
+                // An empty list is a valid choice: deleting every webhook must stick across restarts
+                if (Array.isArray(data)) {
                     return data;
                 }
             }
         } catch (err) {
             logger.error('Webhooks', 'Failed to read webhooks file:', err.message);
+            return []; // never overwrite a file we failed to parse
         }
 
-        // Initialize with config defaults
+        // First run: seed from WEBHOOK_URLS (empty unless configured)
         const defaults = config.WEBHOOK_URLS.map((url, i) => ({
             id: 'wh_' + (i + 1),
             url,
@@ -128,7 +130,20 @@ class WebhookManager {
         }
     }
 
+    /**
+     * Delivers one event with retries: network errors, HTTP 429 and 5xx are retried
+     * with backoff (1s, 4s, ...) up to WEBHOOK_MAX_ATTEMPTS. 2xx and other 4xx are final.
+     */
     async sendToUrl(url, payload, signature, event) {
+        const maxAttempts = config.WEBHOOK_MAX_ATTEMPTS;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const outcome = await this.sendOnce(url, payload, signature, event, attempt, maxAttempts);
+            if (!outcome.retryable || attempt === maxAttempts) return outcome;
+            await new Promise(r => setTimeout(r, 1000 * Math.pow(4, attempt - 1)));
+        }
+    }
+
+    async sendOnce(url, payload, signature, event, attempt = 1, maxAttempts = 1) {
         const startTime = Date.now();
         const headers = {
             'Content-Type': 'application/json',
@@ -137,6 +152,9 @@ class WebhookManager {
 
         if (signature) {
             headers['X-Hub-Signature-256'] = signature;
+        }
+        if (attempt > 1) {
+            headers['X-BotsApp-Delivery-Attempt'] = String(attempt);
         }
 
         try {
@@ -154,6 +172,7 @@ class WebhookManager {
                 statusCode: res.status,
                 durationMs: duration,
                 success: res.status >= 200 && res.status < 300,
+                attempt,
                 timestamp: new Date().toISOString()
             };
 
@@ -166,9 +185,11 @@ class WebhookManager {
 
             if (res.status >= 200 && res.status < 300) {
                 logger.webhook(`Delivered [${event}] to ${url} (${res.status} in ${duration}ms)`);
-            } else {
-                logger.warn('Webhook', `HTTP ${res.status} from ${url} for event [${event}]`);
+                return { success: true, retryable: false };
             }
+            const retryable = res.status === 429 || res.status >= 500;
+            logger.warn('Webhook', `HTTP ${res.status} from ${url} for event [${event}] (attempt ${attempt}/${maxAttempts}${retryable && attempt < maxAttempts ? ', retrying' : ''})`);
+            return { success: false, retryable };
         } catch (err) {
             const duration = Date.now() - startTime;
             const logEntry = {
@@ -179,6 +200,7 @@ class WebhookManager {
                 durationMs: duration,
                 success: false,
                 error: err.message,
+                attempt,
                 timestamp: new Date().toISOString()
             };
 
@@ -189,7 +211,8 @@ class WebhookManager {
                 this.eventEmitter('webhook:delivered', logEntry);
             }
 
-            logger.error('Webhook', `Failed to deliver [${event}] to ${url}: ${err.message}`);
+            logger.error('Webhook', `Failed to deliver [${event}] to ${url} (attempt ${attempt}/${maxAttempts}): ${err.message}`);
+            return { success: false, retryable: true };
         }
     }
 }

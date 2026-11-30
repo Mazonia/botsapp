@@ -1,28 +1,27 @@
-version: '3.8'
-
 services:
   botsapp:
     build: .
     container_name: botsapp_gateway
     restart: unless-stopped
+    # Chromium needs more shared memory than Docker's 64 MB default
+    shm_size: "1gb"
     ports:
-      - "3001:3001"
+      # Bound to localhost. Put a reverse proxy (Caddy / Nginx) with HTTPS in front to expose it.
+      - "127.0.0.1:3001:3001"
+    env_file:
+      - path: .env
+        required: false
     environment:
-      - PORT=3001
       - HOST=0.0.0.0
-      - API_KEY=
-      - WEBHOOK_URLS=http://host.docker.internal:8000/webhooks/whatsapp
-      - WA_DAILY_LIMIT=120
-      - ANTI_BAN_SPEED_MULTIPLIER=1.0
-      - WARMUP_PROTECTION=true
-      - HEADLESS=true
+      - PORT=3001
     volumes:
       - botsapp_auth:/app/.wwebjs_auth
       - botsapp_data:/app/data
       - botsapp_logs:/app/logs
+      - botsapp_uploads:/app/uploads
 
 volumes:
   botsapp_auth:
   botsapp_data:
   botsapp_logs:
-
+  botsapp_uploads:

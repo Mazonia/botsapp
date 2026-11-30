@@ -19,6 +19,52 @@ class WhatsAppGateway {
         this.latestQrDataUrl = null;
         this.clientInfo = null;
         this.eventEmitter = null;
+        this.reconnectTimer = null;
+        this.reconnectAttempts = 0;
+        this.shuttingDown = false;
+    }
+
+    /** Destroys the current Chromium-backed client (bounded wait) so its profile lock is released. */
+    async destroyClient() {
+        const old = this.client;
+        this.client = null;
+        if (!old || typeof old.destroy !== 'function') return;
+        try {
+            old.removeAllListeners();
+        } catch (_) {}
+        await Promise.race([
+            old.destroy(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('destroy timeout')), 6000))
+        ]).catch(err => logger.warn('Gateway', `Previous client teardown: ${err.message}`));
+    }
+
+    /** Reconnect with backoff (5s, 10s, 20s ... max 5 min). Only one reconnect is ever pending. */
+    scheduleReconnect() {
+        if (this.shuttingDown || this.reconnectTimer) return;
+        const delay = Math.min(5000 * Math.pow(2, this.reconnectAttempts), 5 * 60 * 1000);
+        this.reconnectAttempts++;
+        logger.info('Gateway', `Reconnecting in ${Math.round(delay / 1000)}s (attempt ${this.reconnectAttempts})...`);
+        this.reconnectTimer = setTimeout(async () => {
+            this.reconnectTimer = null;
+            try {
+                await this.destroyClient();
+                if (!this.shuttingDown) this.initialize();
+            } catch (e) {
+                logger.error('Gateway', 'Auto-reconnect handler error:', e.message);
+                this.scheduleReconnect();
+            }
+        }, delay);
+    }
+
+    /** Graceful stop for SIGINT/SIGTERM: closes Chromium cleanly so the saved session isn't corrupted. */
+    async shutdown() {
+        this.shuttingDown = true;
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        this.isReady = false;
+        await this.destroyClient();
     }
 
     setEventEmitter(emitter) {
@@ -67,6 +113,7 @@ class WhatsAppGateway {
 
         this.client.initialize().catch(err => {
             logger.error('Gateway', 'Initialization error:', err.message || err);
+            this.scheduleReconnect();
         });
     }
 
@@ -99,6 +146,7 @@ class WhatsAppGateway {
 
         this.client.on('ready', async () => {
             this.isReady = true;
+            this.reconnectAttempts = 0;
             this.isAuthenticating = false;
             this.latestQrRaw = null;
             this.latestQrDataUrl = null;
@@ -156,15 +204,8 @@ class WhatsAppGateway {
             this.emit('session:disconnected', { reason });
             webhooks.dispatch('session:disconnected', { reason });
 
-            // Auto-reconnect after 5 seconds
-            setTimeout(() => {
-                try {
-                    logger.info('Gateway', 'Attempting automatic client reconnect...');
-                    this.initialize();
-                } catch (e) {
-                    logger.error('Gateway', 'Auto-reconnect handler error:', e.message);
-                }
-            }, 5000);
+            // Tear down the dead browser first, then reconnect with backoff
+            this.scheduleReconnect();
         });
 
         this.client.on('message', async (msg) => {
@@ -794,14 +835,11 @@ class WhatsAppGateway {
         this.latestQrDataUrl = null;
         this.clientInfo = null;
 
-        try {
-            if (this.client && typeof this.client.destroy === 'function') {
-                await Promise.race([
-                    this.client.destroy(),
-                    new Promise((_, reject) => setTimeout(() => reject(new Error('destroy timeout')), 6000))
-                ]).catch(() => {});
-            }
-        } catch (_) {}
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        await this.destroyClient();
 
         // Remove auth directory
         if (fs.existsSync(config.AUTH_DIR)) {

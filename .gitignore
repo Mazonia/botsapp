@@ -38,3 +38,9 @@ Thumbs.db
 
 # Generated API key
 data/.api_key
+
+# Runtime state (generated on first start)
+data/webhooks.json
+data/campaigns.json
+data/.daily_count.json
+data/.session_start

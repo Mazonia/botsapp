@@ -1,7 +1,8 @@
 # BotsApp - Enterprise Standalone WhatsApp Gateway and API Platform
 
 [![Version](https://img.shields.io/badge/version-2.0.0-emerald.svg)](https://github.com/Mazonia/botsapp)
-[![Node.js](https://img.shields.io/badge/Node.js-v18%2B-blue.svg)](https://nodejs.org)
+[![CI](https://github.com/Mazonia/botsapp/actions/workflows/ci.yml/badge.svg)](https://github.com/Mazonia/botsapp/actions/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-v20%2B-blue.svg)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 BotsApp is an enterprise-grade, standalone WhatsApp Gateway, REST API service, and automation platform. Originally designed as the communication backbone for GeekByte LMS, it has been completely decoupled into an independent, full-featured microservice ready for production deployment, internal operations, or contractor outsourcing.
@@ -38,7 +39,7 @@ BotsApp solves the challenge of connecting applications, web platforms, and CRMs
   - Serialized FIFO send queue ensuring zero concurrent flood requests.
   - Progressive session warmup delays tailored to session age.
   - Dynamic human typing speed simulation (`chat.sendStateTyping()`).
-  - Daily send volume limits with automatic midnight resets.
+  - Daily send volume limits with automatic midnight resets. The counter is saved to disk, so restarting the server does not reset it.
 - **Clean and Modern Web Dashboard:**
   - Dual theme support: instant toggle between Light and Dark mode with persistent user preference.
   - Interactive tooltips throughout the interface for zero-friction navigation.
@@ -57,6 +58,8 @@ BotsApp solves the challenge of connecting applications, web platforms, and CRMs
 - **Universal Webhooks Engine:**
   - Dispatches inbound messages, delivery receipts (sent, delivered, read/blue ticks), and session lifecycle events.
   - HMAC SHA-256 payload signing for request authenticity.
+  - Automatic retries with backoff for network errors, HTTP 429 and 5xx (`WEBHOOK_MAX_ATTEMPTS`, default 3). Retries carry an `X-BotsApp-Delivery-Attempt` header.
+  - No webhooks are configured out of the box. Add them in the dashboard or seed them with `WEBHOOK_URLS`.
   - Full backward compatibility with existing GeekByte LMS webhooks.
 - **Developer Tools and SDKs:**
   - Drop-in Laravel / PHP Client (`sdk/BotsAppClient.php`).
@@ -121,7 +124,19 @@ npm install
 cp .env.example .env
 ```
 
-Review `.env` to configure your port, webhook destinations, or daily send limits.
+Review `.env` to configure your port, webhook destinations, or daily send limits. The important settings:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `API_KEY` | *(generated)* | Key for the API and dashboard login. Leave empty to auto-generate into `data/.api_key` |
+| `HOST` / `PORT` | `127.0.0.1` / `3001` | Bind address. Use `0.0.0.0` only behind a firewall or reverse proxy |
+| `WEBHOOK_URLS` | *(empty)* | Comma-separated URLs that seed the webhook list on first start |
+| `WEBHOOK_SECRET` | *(empty)* | Signs webhook bodies with HMAC SHA-256 |
+| `WA_DAILY_LIMIT` | `120` | Max messages per day (anti-ban) |
+| `WARMUP_PROTECTION` | `true` | Slower pacing for newly linked numbers |
+| `DATA_DIR` | `./data` | Where runtime state is stored |
+
+> **Chromium on npm 11+:** if `npm install` warns that puppeteer's install script was skipped, run `npx puppeteer browsers install chrome`, or point `PUPPETEER_EXECUTABLE_PATH` at an installed Chrome/Edge.
 
 ### 3. Run Locally
 
@@ -133,15 +148,21 @@ Or on Windows:
 - Run `start.bat` or `start.ps1`
 - Or launch as a background daemon: `node start_detached.js`
 
-Open **http://localhost:3001** in your browser to scan the QR code and access the dashboard.
+Open **http://localhost:3001** in your browser, sign in with your API key, and scan the QR code with WhatsApp (*Settings → Linked devices*).
+
+`Ctrl+C` (or `SIGTERM`) shuts down gracefully: Chromium is closed cleanly so the saved WhatsApp session is not corrupted. If WhatsApp disconnects, BotsApp tears down the dead browser and reconnects with backoff (5s → 10s → … → 5 min).
 
 ---
 
 ## Docker Deployment
 
 ```bash
-docker-compose up -d
+cp .env.example .env      # optional: set API_KEY, WEBHOOK_URLS, ...
+docker compose up -d --build
+docker compose logs -f botsapp   # shows the generated API key and the QR code on first start
 ```
+
+The image runs as a non-root user, uses the system Chromium, includes a health check on `/api/health`, and stops gracefully on `docker stop`. A `.dockerignore` keeps `.env`, your WhatsApp session and local data out of the image. The WhatsApp session, data, logs and uploads live in named volumes. By default the port is published on `127.0.0.1` only; put a reverse proxy with HTTPS (Caddy, Nginx, Traefik) in front to expose it.
 
 ---
 
@@ -150,6 +171,8 @@ docker-compose up -d
 ```bash
 npm test
 ```
+
+The suite covers authentication, CSRF and socket hardening, webhook persistence and retries, and the persisted daily limit. It runs on Node 22 and 24 in GitHub Actions, together with a Docker build.
 
 ## API Reference Overview
 

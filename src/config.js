@@ -3,7 +3,8 @@ const fs = require('fs');
 require('dotenv').config();
 
 // Ensure data, uploads, and logs directories exist
-const dataDir = path.resolve(__dirname, '../data');
+// DATA_DIR lets Docker volumes / tests point state somewhere else
+const dataDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, '../data'));
 const uploadsDir = path.resolve(__dirname, '../uploads');
 const logsDir = path.resolve(__dirname, '../logs');
 const authDir = path.resolve(__dirname, '../.wwebjs_auth');
@@ -21,12 +22,11 @@ module.exports = {
     API_KEY: process.env.API_KEY || null,
     
     // Webhooks
-    WEBHOOK_URLS: process.env.WEBHOOK_URLS 
-        ? process.env.WEBHOOK_URLS.split(',').map(u => u.trim()).filter(Boolean)
-        : [
-            'http://127.0.0.1:8000/webhooks/whatsapp',
-            'http://localhost:8000/webhooks/whatsapp'
-        ],
+    // Seed webhook destinations used only when data/webhooks.json does not exist yet.
+    // Empty by default: nothing is sent anywhere until you add a webhook.
+    WEBHOOK_URLS: [...new Set((process.env.WEBHOOK_URLS || '')
+        .split(',').map(u => u.trim()).filter(Boolean))],
+    WEBHOOK_MAX_ATTEMPTS: Math.max(1, parseInt(process.env.WEBHOOK_MAX_ATTEMPTS || '3', 10) || 3),
     WEBHOOK_SECRET: process.env.WEBHOOK_SECRET || '',
     
     // Anti-ban & rate limiting
@@ -46,6 +46,7 @@ module.exports = {
     UPLOADS_DIR: uploadsDir,
     LOGS_DIR: logsDir,
     AUTH_DIR: authDir,
-    SESSION_START_FILE: path.join(dataDir, '.session_start')
+    SESSION_START_FILE: path.join(dataDir, '.session_start'),
+    DAILY_COUNT_FILE: path.join(dataDir, '.daily_count.json')
 };
 

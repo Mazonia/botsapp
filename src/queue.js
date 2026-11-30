@@ -12,6 +12,27 @@ class SendQueue {
         this.dailyDate = new Date().toDateString();
         this.eventEmitter = null;
         this.clientGetter = null;
+        this.loadDailyCount();
+    }
+
+    // The daily anti-ban counter survives restarts, so restarting can't bypass WA_DAILY_LIMIT
+    loadDailyCount() {
+        try {
+            if (fs.existsSync(config.DAILY_COUNT_FILE)) {
+                const saved = JSON.parse(fs.readFileSync(config.DAILY_COUNT_FILE, 'utf8'));
+                if (saved && saved.date === this.dailyDate && Number.isFinite(saved.count)) {
+                    this.dailyCount = Math.max(0, saved.count);
+                }
+            }
+        } catch (_) {}
+    }
+
+    saveDailyCount() {
+        try {
+            fs.writeFileSync(config.DAILY_COUNT_FILE, JSON.stringify({ date: this.dailyDate, count: this.dailyCount }));
+        } catch (err) {
+            logger.warn('AntiBan', `Could not persist daily send count: ${err.message}`);
+        }
     }
 
     setEventEmitter(emitter) {
@@ -40,6 +61,7 @@ class SendQueue {
     incrementDailyCount() {
         this.getDailySendCount();
         this.dailyCount++;
+        this.saveDailyCount();
         this.emitQueueChange();
         return this.dailyCount;
     }
@@ -69,6 +91,7 @@ class SendQueue {
                 fs.unlinkSync(config.SESSION_START_FILE);
             }
             this.dailyCount = 0;
+            this.saveDailyCount();
             this.emitQueueChange();
         } catch (_) {}
     }

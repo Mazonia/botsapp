@@ -95,5 +95,25 @@ server.listen(config.PORT, config.HOST, () => {
     whatsapp.initialize();
 });
 
+// Graceful shutdown: Ctrl+C, `docker stop`, PM2 restarts. Closing Chromium cleanly
+// keeps the saved WhatsApp session from being corrupted mid-write.
+let shuttingDown = false;
+async function gracefulShutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.warn('System', `${signal} received. Shutting down gracefully...`);
+    const forceExit = setTimeout(() => process.exit(1), 15000);
+    forceExit.unref();
+    try {
+        io.close();
+        server.close();
+        await whatsapp.shutdown();
+    } catch (err) {
+        logger.error('System', 'Shutdown error:', err.message || err);
+    }
+    process.exit(0);
+}
+['SIGINT', 'SIGTERM'].forEach(sig => process.on(sig, () => gracefulShutdown(sig)));
+
 module.exports = { app, server };
 

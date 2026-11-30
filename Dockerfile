@@ -1,61 +1,37 @@
-FROM node:20-bullseye-slim
+FROM node:22-bookworm-slim
 
-# Install latest chrome dev tools and fonts to support puppeteer
+# System Chromium + fonts for whatsapp-web.js (puppeteer's bundled download is skipped)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget \
-    gnupg \
-    ca-certificates \
-    procps \
-    chromium \
-    fonts-liberation \
-    libasound2 \
-    libatk-bridge2.0-0 \
-    libatk1.0-0 \
-    libc6 \
-    libcairo2 \
-    libcups2 \
-    libdbus-1-3 \
-    libexpat1 \
-    libfontconfig1 \
-    libgbm1 \
-    libgcc1 \
-    libglib2.0-0 \
-    libgtk-3-0 \
-    libnspr4 \
-    libnss3 \
-    libpango-1.0-0 \
-    libpangocairo-1.0-0 \
-    libstdc++6 \
-    libx11-6 \
-    libx11-xcb1 \
-    libxcb1 \
-    libxcomposite1 \
-    libxcursor1 \
-    libxdamage1 \
-    libxext6 \
-    libxfixes3 \
-    libxi6 \
-    libxrandr2 \
-    libxrender1 \
-    libxss1 \
-    libxtst6 \
-    lsb-release \
-    xdg-utils \
+        chromium \
+        ca-certificates \
+        fonts-liberation \
+        fonts-noto-color-emoji \
+        dumb-init \
     && rm -rf /var/lib/apt/lists/*
 
-# Set Chrome executable environment variable for puppeteer
-ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=3001 \
+    PUPPETEER_SKIP_DOWNLOAD=true \
+    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm ci --only=production
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
 COPY . .
 
-# Expose API and Web Dashboard port
+# Run as the unprivileged "node" user; state lives in mounted volumes
+RUN mkdir -p data uploads logs .wwebjs_auth && chown -R node:node /app
+USER node
+
 EXPOSE 3001
 
-CMD ["npm", "start"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3001)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
+# dumb-init forwards SIGTERM so `docker stop` triggers BotsApp's graceful shutdown
+ENTRYPOINT ["dumb-init", "--"]
+CMD ["node", "src/index.js"]
