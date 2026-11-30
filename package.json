@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node --test test/",
+    "test": "node --test \"test/**/*.test.js\"",
     "docker:up": "docker compose up -d --build",
     "docker:logs": "docker compose logs -f botsapp"
   },
