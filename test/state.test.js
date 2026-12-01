@@ -22,6 +22,13 @@ test('WEBHOOK_URLS seeds are de-duplicated and nothing is seeded by default', ()
     assert.equal(webhooks.getWebhooks().length, 1);
 });
 
+test('the same endpoint cannot be added twice (localhost == 127.0.0.1)', () => {
+    const webhooks = require('../src/webhooks');
+    const hook = webhooks.addWebhook('http://127.0.0.1:8123/webhooks/whatsapp');
+    assert.throws(() => webhooks.addWebhook('http://localhost:8123/webhooks/whatsapp'), /already exists/);
+    webhooks.removeWebhook(hook.id);
+});
+
 test('deleting every webhook sticks across restarts', () => {
     const webhooks = require('../src/webhooks');
     for (const w of [...webhooks.getWebhooks()]) webhooks.removeWebhook(w.id);

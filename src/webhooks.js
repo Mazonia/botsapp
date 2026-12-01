@@ -68,6 +68,20 @@ class WebhookManager {
         if (!['http:', 'https:'].includes(parsed.protocol)) {
             throw new Error('Webhook URL must use http or https');
         }
+        // Same endpoint twice would deliver every event twice
+        const sameEndpoint = (u) => {
+            try {
+                const a = new URL(u);
+                const host = (h) => (h === 'localhost' ? '127.0.0.1' : h);
+                return a.protocol === parsed.protocol && host(a.hostname) === host(parsed.hostname)
+                    && (a.port || '') === (parsed.port || '') && a.pathname === parsed.pathname && a.search === parsed.search;
+            } catch (_) {
+                return false;
+            }
+        };
+        if (this.webhooks.some(w => sameEndpoint(w.url))) {
+            throw new Error('A webhook for this URL already exists');
+        }
         const id = 'wh_' + Date.now().toString(36);
         const newHook = {
             id,
