@@ -35,25 +35,29 @@
 
     <!-- Top Navigation Header -->
     <header class="sticky top-0 z-50 bg-white/80 dark:bg-[#0c1220]/90 backdrop-blur-xl border-b border-slate-200 dark:border-white/10 px-4 lg:px-8 py-3.5 flex items-center justify-between transition-colors">
-        <div class="flex items-center gap-3.5">
-            <div class="w-10 h-10 rounded-2xl bg-gradient-to-tr from-emerald-600 to-teal-400 p-0.5 shadow-lg shadow-emerald-500/20 flex items-center justify-center">
+        <div class="flex items-center gap-3.5 min-w-0">
+            <div class="w-10 h-10 shrink-0 rounded-2xl bg-gradient-to-tr from-emerald-600 to-teal-400 p-0.5 shadow-lg shadow-emerald-500/20 flex items-center justify-center">
                 <div class="w-full h-full bg-white dark:bg-[#090d16] rounded-[14px] flex items-center justify-center text-emerald-600 dark:text-emerald-400">
                     <i data-lucide="message-square" class="w-5 h-5"></i>
                 </div>
             </div>
-            <div>
+            <div class="hidden sm:block">
                 <div class="flex items-center gap-2">
                     <span class="text-base font-extrabold tracking-tight text-slate-900 dark:text-white">BotsApp</span>
-                    <span class="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/10 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30">Gateway v2.0</span>
+                    <span class="hidden md:inline text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/10 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30">Gateway v3.0</span>
                 </div>
-                <p class="text-xs text-slate-500 dark:text-slate-400">Enterprise Standalone WhatsApp Engine</p>
+                <p class="hidden md:block text-xs text-slate-500 dark:text-slate-400">Multi-user WhatsApp Gateway</p>
             </div>
         </div>
 
         <!-- Header Status & Action Controls -->
-        <div class="flex items-center gap-2.5">
+        <div class="flex items-center gap-2 sm:gap-2.5 min-w-0">
+            <!-- Workspace Switcher -->
+            <label for="wsSwitcher" class="sr-only">Workspace</label>
+            <select id="wsSwitcher" onchange="handleWorkspaceSwitch(this.value)" data-tooltip="Switch workspace (each has its own WhatsApp number)" data-tooltip-pos="bottom" class="max-w-[9rem] sm:max-w-[14rem] px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800/80 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 focus:outline-none focus:border-emerald-500"></select>
+
             <!-- Dynamic State Badge -->
-            <div id="topStatusBadge" data-tooltip="Live WhatsApp connection state with linked device" class="flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 transition-all duration-300">
+            <div id="topStatusBadge" data-tooltip="Live WhatsApp connection state with linked device" class="hidden lg:flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 transition-all duration-300">
                 <span class="w-2 h-2 rounded-full bg-amber-500 animate-ping"></span>
                 <span id="topStatusText">Connecting...</span>
             </div>
@@ -65,16 +69,33 @@
             </button>
 
             <!-- Pairing Code Button -->
-            <button onclick="openPairingModal()" data-tooltip="Link phone using 8-character code without camera" class="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition">
+            <button onclick="openPairingModal()" data-min-role="admin" data-tooltip="Link phone using 8-character code without camera" class="hidden xl:flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition">
                 <i data-lucide="key" class="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400"></i>
                 Pairing Code
             </button>
 
             <!-- Reset Session Button -->
-            <button onclick="triggerResetSession()" data-tooltip="Disconnect device and generate a fresh QR code" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 border border-rose-500/20 transition">
+            <button onclick="triggerResetSession()" data-min-role="admin" data-tooltip="Unlink the phone and generate a fresh QR code" data-tooltip-pos="bottom" class="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 border border-rose-500/20 transition">
                 <i data-lucide="refresh-cw" class="w-3.5 h-3.5 text-rose-500 dark:text-rose-400"></i>
-                <span class="hidden sm:inline">Reset Session</span>
+                <span class="hidden md:inline">Reset Session</span>
             </button>
+
+            <!-- User Menu -->
+            <div class="relative">
+                <button id="userMenuBtn" onclick="toggleUserMenu(event)" aria-haspopup="true" aria-expanded="false" aria-label="Account menu" class="w-9 h-9 rounded-full bg-gradient-to-tr from-emerald-600 to-teal-400 text-white text-xs font-bold flex items-center justify-center shadow">
+                    <span id="userInitials">?</span>
+                </button>
+                <div id="userMenu" class="hidden absolute right-0 mt-2 w-64 glass-panel rounded-2xl p-2 z-[60] text-xs">
+                    <div class="px-3 py-2 border-b border-slate-200 dark:border-white/10 mb-1">
+                        <p id="userMenuName" class="font-bold text-slate-900 dark:text-white truncate"></p>
+                        <p id="userMenuEmail" class="text-slate-500 dark:text-slate-400 truncate"></p>
+                        <p id="userMenuRole" class="text-[10px] mt-1 font-semibold text-emerald-600 dark:text-emerald-400"></p>
+                    </div>
+                    <button onclick="openProfileModal()" class="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-white/5 text-slate-700 dark:text-slate-200 flex items-center gap-2"><i data-lucide="user-cog" class="w-3.5 h-3.5"></i> Profile &amp; password</button>
+                    <button onclick="openCreateWorkspaceModal()" class="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-white/5 text-slate-700 dark:text-slate-200 flex items-center gap-2"><i data-lucide="plus-square" class="w-3.5 h-3.5"></i> New workspace</button>
+                    <button onclick="logout()" class="w-full text-left px-3 py-2 rounded-xl hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center gap-2"><i data-lucide="log-out" class="w-3.5 h-3.5"></i> Sign out</button>
+                </div>
+            </div>
         </div>
     </header>
 
@@ -115,7 +136,7 @@
                 <span>Auto-Responder</span>
             </button>
 
-            <button onclick="switchTab('webhooks')" id="nav-webhooks" data-tooltip="Configure external webhook HTTP destinations" data-tooltip-pos="bottom" class="nav-btn flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-white/5 transition">
+            <button onclick="switchTab('webhooks')" id="nav-webhooks" data-min-role="admin" data-tooltip="Configure external webhook HTTP destinations" data-tooltip-pos="bottom" class="nav-btn flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-white/5 transition">
                 <i data-lucide="webhook" class="w-4 h-4 text-rose-600 dark:text-rose-400"></i>
                 <span>Webhooks</span>
             </button>
@@ -123,6 +144,18 @@
             <button onclick="switchTab('docs')" id="nav-docs" data-tooltip="Developer API specs, cURL, PHP, and Python examples" data-tooltip-pos="bottom" class="nav-btn flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-white/5 transition">
                 <i data-lucide="code" class="w-4 h-4 text-emerald-600 dark:text-emerald-400"></i>
                 <span>API Docs & SDK</span>
+            </button>
+
+            <div class="text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 px-3 pt-3 pb-1 hidden md:block">Workspace</div>
+
+            <button onclick="switchTab('workspace')" id="nav-workspace" data-tooltip="Team members, invites, API key and workspace settings" data-tooltip-pos="bottom" class="nav-btn flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-white/5 transition">
+                <i data-lucide="users-round" class="w-4 h-4 text-sky-600 dark:text-sky-400"></i>
+                <span>Team &amp; Settings</span>
+            </button>
+
+            <button onclick="switchTab('admin')" id="nav-admin" data-instance-admin-only data-tooltip="Users, workspaces and sign-up settings for this server" data-tooltip-pos="bottom" class="nav-btn flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-white/5 transition">
+                <i data-lucide="server-cog" class="w-4 h-4 text-rose-600 dark:text-rose-400"></i>
+                <span>Server Admin</span>
             </button>
 
             <!-- Bottom Session Info Widget -->
@@ -229,6 +262,20 @@
                                     </div>
                                 </div>
 
+                                <!-- Idle: no browser running for this workspace -->
+                                <div id="dashIdleBox" class="hidden py-8 px-4 space-y-3 w-64 mx-auto">
+                                    <div class="w-16 h-16 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 flex items-center justify-center mx-auto">
+                                        <i data-lucide="smartphone" class="w-8 h-8"></i>
+                                    </div>
+                                    <h4 class="text-sm font-bold text-slate-800 dark:text-slate-100">No phone linked</h4>
+                                    <p id="dashIdleText" class="text-xs text-slate-500 dark:text-slate-400">Link a WhatsApp number to start sending and receiving messages in this workspace.</p>
+                                    <button onclick="startSession()" id="btnStartSession" data-min-role="admin" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition shadow-lg shadow-emerald-600/20 inline-flex items-center gap-1.5">
+                                        <i data-lucide="qr-code" class="w-3.5 h-3.5"></i>
+                                        Link WhatsApp
+                                    </button>
+                                    <p class="agent-only text-[11px] text-amber-600 dark:text-amber-400">Ask a workspace admin to link the phone.</p>
+                                </div>
+
                                 <!-- QR Image Display -->
                                 <div id="dashQrBox" class="p-2 bg-white rounded-2xl shadow-inner">
                                     <img id="dashQrImg" src="" alt="WhatsApp QR Code" class="w-64 h-64 mx-auto object-contain hidden rounded-lg">
@@ -245,7 +292,7 @@
                                     <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
                                     Refresh
                                 </button>
-                                <button onclick="openPairingModal()" data-tooltip="Request an 8-character phone pairing code" class="px-3.5 py-2 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold border border-slate-300 dark:border-white/10 transition flex items-center gap-1.5">
+                                <button onclick="openPairingModal()" data-min-role="admin" data-tooltip="Request an 8-character phone pairing code" class="px-3.5 py-2 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold border border-slate-300 dark:border-white/10 transition flex items-center gap-1.5">
                                     <i data-lucide="smartphone" class="w-3.5 h-3.5"></i>
                                     Link with Phone Number
                                 </button>
@@ -285,7 +332,7 @@
                         </div>
 
                         <!-- System Queue Controls -->
-                        <div class="p-4 rounded-2xl bg-slate-100 dark:bg-white/[0.02] border border-slate-200 dark:border-white/5 space-y-2">
+                        <div data-min-role="admin" class="p-4 rounded-2xl bg-slate-100 dark:bg-white/[0.02] border border-slate-200 dark:border-white/5 space-y-2">
                             <div class="flex items-center justify-between text-xs">
                                 <span class="font-semibold text-slate-700 dark:text-slate-300">Queue Management</span>
                                 <div class="flex items-center gap-2">
@@ -562,7 +609,7 @@
                         <h3 class="text-base font-bold text-slate-900 dark:text-white">Broadcast Campaign Engine</h3>
                         <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Send personalized messages to thousands with smart human pacing and zero ban risk.</p>
                     </div>
-                    <button onclick="openNewCampaignModal()" data-tooltip="Create a new mass broadcast" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shadow-lg shadow-emerald-600/20">
+                    <button onclick="openNewCampaignModal()" data-min-role="admin" data-tooltip="Create a new mass broadcast" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shadow-lg shadow-emerald-600/20">
                         <i data-lucide="plus" class="w-3.5 h-3.5"></i>
                         New Campaign
                     </button>
@@ -662,7 +709,7 @@
                         <h3 class="text-base font-bold text-slate-900 dark:text-white">Keyword Auto-Responder &amp; Chatbot</h3>
                         <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Define automated keyword reply rules with humanized delays.</p>
                     </div>
-                    <button onclick="openNewRuleModal()" data-tooltip="Create a new automated response rule" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shadow-lg shadow-emerald-600/20">
+                    <button onclick="openNewRuleModal()" data-min-role="admin" data-tooltip="Create a new automated response rule" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shadow-lg shadow-emerald-600/20">
                         <i data-lucide="plus" class="w-3.5 h-3.5"></i>
                         Add Rule
                     </button>
@@ -755,47 +802,312 @@
                             <button onclick="switchCodeLang('python')" id="btn-lang-python" class="text-xs font-bold text-slate-500 hover:text-slate-900 dark:hover:text-white">Python</button>
                         </div>
 
-                        <!-- Code Boxes -->
-                        <div id="code-curl" class="code-box p-4 bg-slate-900 dark:bg-slate-950 rounded-2xl font-mono text-xs overflow-x-auto text-emerald-400">
-curl -X POST http://localhost:3001/api/send \
-  -H "Content-Type: application/json" \
-  -d '{"phone": "233241234567", "message": "Hello from API!"}'
+                        <div class="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-800 dark:text-emerald-300">
+                            Every request needs this workspace's API key in the <code class="font-mono">X-Api-Key</code> header (or <code class="font-mono">Authorization: Bearer</code>).
+                            A key only works for the workspace that created it. Admins create keys under
+                            <button onclick="switchTab('workspace')" class="font-bold underline">Team &amp; Settings</button>.
                         </div>
 
-                        <div id="code-php" class="code-box hidden p-4 bg-slate-900 dark:bg-slate-950 rounded-2xl font-mono text-xs overflow-x-auto text-sky-400">
-// Drop-in Laravel Client
-use App\Services\BotsAppClient;
+                        <!-- Code Boxes (origin is filled in by app.js) -->
+                        <pre id="code-curl" class="code-box p-4 bg-slate-900 dark:bg-slate-950 rounded-2xl font-mono text-xs overflow-x-auto text-emerald-400 whitespace-pre">
+curl -X POST <span class="js-origin">http://localhost:3001</span>/api/send \
+  -H "Content-Type: application/json" \
+  -H "X-Api-Key: YOUR_WORKSPACE_API_KEY" \
+  -d '{"phone": "233241234567", "message": "Hello from API!"}'</pre>
 
-$client = new BotsAppClient();
+                        <pre id="code-php" class="code-box hidden p-4 bg-slate-900 dark:bg-slate-950 rounded-2xl font-mono text-xs overflow-x-auto text-sky-400 whitespace-pre">
+// Drop-in Laravel / PHP client (sdk/BotsAppClient.php)
+$client = new \App\Services\BotsAppClient('<span class="js-origin">http://localhost:3001</span>', 'YOUR_WORKSPACE_API_KEY');
 $response = $client->sendMessage('233241234567', 'Hello from Laravel!');
 
-// Send Rich Media
-$client->sendMedia('233241234567', '/path/to/invoice.pdf', 'Your invoice');
-                        </div>
+// Send rich media (a public URL, or a local file path that the SDK uploads)
+$client->sendMedia('233241234567', storage_path('app/invoice.pdf'), 'Your invoice');</pre>
 
-                        <div id="code-js" class="code-box hidden p-4 bg-slate-900 dark:bg-slate-950 rounded-2xl font-mono text-xs overflow-x-auto text-amber-400">
-const axios = require('axios');
-
-const res = await axios.post('http://localhost:3001/api/send', {
-    phone: '233241234567',
-    message: 'Hello from Node.js!'
+                        <pre id="code-js" class="code-box hidden p-4 bg-slate-900 dark:bg-slate-950 rounded-2xl font-mono text-xs overflow-x-auto text-amber-400 whitespace-pre">
+const res = await fetch('<span class="js-origin">http://localhost:3001</span>/api/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Api-Key': 'YOUR_WORKSPACE_API_KEY' },
+    body: JSON.stringify({ phone: '233241234567', message: 'Hello from Node.js!' })
 });
-console.log(res.data);
-                        </div>
+console.log(await res.json());</pre>
 
-                        <div id="code-python" class="code-box hidden p-4 bg-slate-900 dark:bg-slate-950 rounded-2xl font-mono text-xs overflow-x-auto text-indigo-400">
+                        <pre id="code-python" class="code-box hidden p-4 bg-slate-900 dark:bg-slate-950 rounded-2xl font-mono text-xs overflow-x-auto text-indigo-400 whitespace-pre">
 import requests
 
-res = requests.post('http://localhost:3001/api/send', json={
-    'phone': '233241234567',
-    'message': 'Hello from Python!'
-})
-print(res.json())
+res = requests.post('<span class="js-origin">http://localhost:3001</span>/api/send',
+    headers={'X-Api-Key': 'YOUR_WORKSPACE_API_KEY'},
+    json={'phone': '233241234567', 'message': 'Hello from Python!'})
+print(res.json())</pre>
+                    </div>
+                </div>
+            </section>
+            <!-- ========================================================= -->
+            <!-- TAB 9: TEAM & WORKSPACE SETTINGS -->
+            <!-- ========================================================= -->
+            <section id="tab-workspace" class="tab-content hidden space-y-6">
+                <div>
+                    <h3 class="text-base font-bold text-slate-900 dark:text-white">Team &amp; Settings</h3>
+                    <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Each workspace has its own WhatsApp number, team, API key, webhooks, bot rules and campaigns.</p>
+                </div>
+
+                <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                    <!-- Members -->
+                    <div class="lg:col-span-7 glass-panel p-5 rounded-3xl space-y-4">
+                        <div class="flex items-center justify-between gap-3">
+                            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">Team Members</h4>
+                            <button onclick="openInviteModal()" data-min-role="admin" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5">
+                                <i data-lucide="user-plus" class="w-3.5 h-3.5"></i>
+                                Invite
+                            </button>
+                        </div>
+                        <div class="overflow-x-auto">
+                            <table class="w-full text-left text-xs">
+                                <thead class="text-slate-500 uppercase font-semibold text-[10px]">
+                                    <tr><th class="py-2 pr-3">Member</th><th class="py-2 pr-3">Role</th><th class="py-2 text-right">Actions</th></tr>
+                                </thead>
+                                <tbody id="membersTableBody" class="divide-y divide-slate-200 dark:divide-white/5 text-slate-700 dark:text-slate-300"></tbody>
+                            </table>
+                        </div>
+                        <div class="text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5">
+                            <p><b>Owner</b>: everything, including deleting the workspace and transferring ownership.</p>
+                            <p><b>Admin</b>: link/unlink the phone, campaigns, bot rules, webhooks, API key and invites.</p>
+                            <p><b>Agent</b>: live inbox, sending messages and number checks.</p>
+                        </div>
+
+                        <div data-min-role="admin" class="pt-2 border-t border-slate-200 dark:border-white/5">
+                            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 py-2">Pending Invites</h4>
+                            <div id="invitesList" class="space-y-2 text-xs"></div>
+                        </div>
+                    </div>
+
+                    <!-- Settings + API key -->
+                    <div class="lg:col-span-5 space-y-6">
+                        <div class="glass-panel p-5 rounded-3xl space-y-3">
+                            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">Workspace Settings</h4>
+                            <form onsubmit="saveWorkspaceSettings(event)" class="space-y-3">
+                                <div>
+                                    <label for="wsSettingName" class="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Workspace name</label>
+                                    <input id="wsSettingName" maxlength="60" class="ws-setting w-full mt-1 px-3.5 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500">
+                                </div>
+                                <div>
+                                    <label for="wsSettingLimit" class="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Daily message limit (anti-ban)</label>
+                                    <input id="wsSettingLimit" type="number" min="1" max="100000" class="ws-setting w-full mt-1 px-3.5 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500">
+                                </div>
+                                <label class="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                                    <input id="wsSettingResponder" type="checkbox" class="ws-setting rounded">
+                                    Auto-responder bot is on for this workspace
+                                </label>
+                                <div class="flex items-center justify-between pt-1">
+                                    <span id="wsSettingsSaved" class="text-[11px] text-emerald-600 dark:text-emerald-400"></span>
+                                    <button type="submit" data-min-role="admin" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Save</button>
+                                </div>
+                            </form>
+                        </div>
+
+                        <div data-min-role="admin" class="glass-panel p-5 rounded-3xl space-y-3">
+                            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">API Key</h4>
+                            <p class="text-xs text-slate-500 dark:text-slate-400">Lets your website, CRM or LMS send messages from this workspace. It is shown only once when created.</p>
+                            <div id="apiKeyStatus" class="p-3 rounded-xl bg-slate-100 dark:bg-slate-950/60 font-mono text-xs text-slate-700 dark:text-slate-300">No API key yet</div>
+                            <div class="flex items-center gap-2">
+                                <button onclick="rotateApiKey()" id="btnRotateKey" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Create API key</button>
+                                <button onclick="revokeApiKey()" id="btnRevokeKey" class="hidden px-4 py-2 text-rose-600 dark:text-rose-400 hover:underline text-xs font-bold">Revoke</button>
+                            </div>
+                        </div>
+
+                        <div data-min-role="admin" class="glass-panel p-5 rounded-3xl space-y-3">
+                            <h4 class="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">Webhook Signing Secret</h4>
+                            <p class="text-xs text-slate-500 dark:text-slate-400">Webhook calls carry <code class="font-mono">X-Hub-Signature-256: sha256=HMAC(secret, body)</code> so your server can verify them.</p>
+                            <div class="flex items-center gap-2">
+                                <input id="webhookSecretField" type="password" readonly class="flex-1 px-3 py-2 text-xs font-mono bg-slate-100 dark:bg-slate-950/60 border border-slate-200 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-200" value="">
+                                <button onclick="toggleSecretVisibility()" class="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 hover:underline">Show</button>
+                                <button onclick="regenerateWebhookSecret()" class="px-3 py-2 text-xs font-bold text-amber-600 dark:text-amber-400 hover:underline">New</button>
+                            </div>
+                            <p id="webhookSecretNote" class="text-[11px] text-slate-400"></p>
+                        </div>
+
+                        <div class="glass-panel p-5 rounded-3xl space-y-3 border-rose-500/30">
+                            <h4 class="text-xs font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">Danger Zone</h4>
+                            <button onclick="leaveWorkspace()" id="btnLeaveWorkspace" class="px-4 py-2 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-white rounded-xl text-xs font-bold">Leave workspace</button>
+                            <button onclick="deleteWorkspace()" data-min-role="owner" class="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold">Delete workspace</button>
+                            <p class="text-[11px] text-slate-400">Deleting unlinks the phone and permanently removes campaigns, bot rules, webhooks and uploads of this workspace.</p>
                         </div>
                     </div>
                 </div>
             </section>
+
+            <!-- ========================================================= -->
+            <!-- TAB 10: SERVER ADMIN (instance admins only) -->
+            <!-- ========================================================= -->
+            <section id="tab-admin" class="tab-content hidden space-y-6">
+                <div class="flex items-center justify-between gap-3">
+                    <div>
+                        <h3 class="text-base font-bold text-slate-900 dark:text-white">Server Admin</h3>
+                        <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Everyone who uses this BotsApp server. Each linked workspace runs its own browser (~300-500 MB RAM).</p>
+                    </div>
+                    <button onclick="createSignupInvite()" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5">
+                        <i data-lucide="link" class="w-3.5 h-3.5"></i>
+                        Sign-up invite link
+                    </button>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div class="glass-panel p-5 rounded-3xl"><p class="text-xs text-slate-500 dark:text-slate-400">Users</p><p id="adminUserCount" class="text-lg font-bold text-slate-900 dark:text-white mt-1">0</p></div>
+                    <div class="glass-panel p-5 rounded-3xl"><p class="text-xs text-slate-500 dark:text-slate-400">Workspaces</p><p id="adminWsCount" class="text-lg font-bold text-slate-900 dark:text-white mt-1">0</p></div>
+                    <div class="glass-panel p-5 rounded-3xl"><p class="text-xs text-slate-500 dark:text-slate-400">Running WhatsApp browsers</p><p id="adminBrowserCount" class="text-lg font-bold text-slate-900 dark:text-white mt-1">0</p></div>
+                </div>
+
+                <div class="glass-panel p-5 rounded-3xl space-y-3">
+                    <h4 class="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">Server Settings</h4>
+                    <form onsubmit="saveInstanceSettings(event)" class="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+                        <label class="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300">
+                            <input id="instAllowSignup" type="checkbox" class="rounded mt-0.5">
+                            <span><b>Open sign-up</b><br><span class="text-slate-500 dark:text-slate-400">Anyone who can reach this server can create an account. Off = invite links only.</span></span>
+                        </label>
+                        <label class="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300">
+                            <input id="instAllowPrivate" type="checkbox" class="rounded mt-0.5">
+                            <span><b>Allow private-network URLs</b><br><span class="text-slate-500 dark:text-slate-400">Webhooks/media to localhost or LAN. Turn off if strangers can sign up.</span></span>
+                        </label>
+                        <div>
+                            <label for="instMaxWs" class="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Workspaces each user may own</label>
+                            <div class="flex gap-2 mt-1">
+                                <input id="instMaxWs" type="number" min="0" max="100" class="w-24 px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white">
+                                <button type="submit" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Save</button>
+                            </div>
+                        </div>
+                    </form>
+                    <p id="instSettingsWarning" class="hidden text-[11px] font-semibold text-amber-600 dark:text-amber-400">⚠ Sign-up is open and private-network URLs are allowed: new users could make this server call addresses on your internal network.</p>
+                </div>
+
+                <div class="glass-panel rounded-3xl overflow-hidden">
+                    <div class="p-4 border-b border-slate-200 dark:border-white/5"><h4 class="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">Users</h4></div>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-xs">
+                            <thead class="bg-slate-50 dark:bg-white/[0.02] text-slate-500 uppercase font-semibold text-[10px]">
+                                <tr><th class="p-3">User</th><th class="p-3">Workspaces</th><th class="p-3">Last sign-in</th><th class="p-3">Status</th><th class="p-3 text-right">Actions</th></tr>
+                            </thead>
+                            <tbody id="adminUsersBody" class="divide-y divide-slate-200 dark:divide-white/5 text-slate-700 dark:text-slate-300"></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="glass-panel rounded-3xl overflow-hidden">
+                    <div class="p-4 border-b border-slate-200 dark:border-white/5"><h4 class="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">Workspaces</h4></div>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-xs">
+                            <thead class="bg-slate-50 dark:bg-white/[0.02] text-slate-500 uppercase font-semibold text-[10px]">
+                                <tr><th class="p-3">Workspace</th><th class="p-3">Owner</th><th class="p-3">Members</th><th class="p-3">WhatsApp</th><th class="p-3 text-right">Actions</th></tr>
+                            </thead>
+                            <tbody id="adminWsBody" class="divide-y divide-slate-200 dark:divide-white/5 text-slate-700 dark:text-slate-300"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
         </main>
+    </div>
+
+    <!-- ONBOARDING: user has no workspace yet -->
+    <div id="onboardingOverlay" class="hidden fixed inset-0 z-[70] bg-slate-100/95 dark:bg-[#090d16]/95 backdrop-blur flex items-center justify-center p-4">
+        <div class="glass-panel max-w-md w-full p-7 rounded-3xl space-y-4 text-center">
+            <div class="w-14 h-14 rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
+                <i data-lucide="briefcase" class="w-7 h-7"></i>
+            </div>
+            <h3 class="text-lg font-bold text-slate-900 dark:text-white">Create your workspace</h3>
+            <p class="text-xs text-slate-500 dark:text-slate-400">A workspace holds one WhatsApp number, its team, API key, bot rules and campaigns. You can invite teammates afterwards.</p>
+            <form id="onboardingForm" onsubmit="handleOnboardingCreate(event)" class="space-y-3 text-left">
+                <label for="onboardingName" class="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Workspace name</label>
+                <input id="onboardingName" required maxlength="60" placeholder="e.g. My Shop Support" class="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500">
+                <button type="submit" class="w-full px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-sm font-bold">Create workspace</button>
+            </form>
+            <p id="onboardingBlocked" class="hidden text-xs text-amber-600 dark:text-amber-400">Creating workspaces is turned off on this server. Ask a teammate to send you an invite link.</p>
+            <p class="text-[11px] text-slate-400">Joining a team instead? Open the invite link you were sent. <button onclick="logout()" class="text-emerald-600 dark:text-emerald-400 font-bold">Sign out</button></p>
+        </div>
+    </div>
+
+    <!-- MODAL: CREATE WORKSPACE -->
+    <div id="createWorkspaceModal" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="glass-panel max-w-sm w-full p-6 rounded-3xl space-y-4">
+            <div class="flex items-center justify-between">
+                <h4 class="text-sm font-bold text-slate-900 dark:text-white">New Workspace</h4>
+                <button onclick="closeModal('createWorkspaceModal')" class="text-slate-400 hover:text-slate-700 dark:hover:text-white text-lg" aria-label="Close">&times;</button>
+            </div>
+            <form onsubmit="handleCreateWorkspace(event)" class="space-y-3">
+                <input id="newWorkspaceName" required maxlength="60" placeholder="Workspace name" class="w-full px-3.5 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500">
+                <p id="createWorkspaceError" class="text-[11px] text-rose-500"></p>
+                <div class="flex justify-end gap-2">
+                    <button type="button" onclick="closeModal('createWorkspaceModal')" class="px-4 py-2 text-xs text-slate-500">Cancel</button>
+                    <button type="submit" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Create</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- MODAL: INVITE TEAMMATE -->
+    <div id="inviteModal" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="glass-panel max-w-sm w-full p-6 rounded-3xl space-y-4">
+            <div class="flex items-center justify-between">
+                <h4 class="text-sm font-bold text-slate-900 dark:text-white">Invite a Teammate</h4>
+                <button onclick="closeModal('inviteModal')" class="text-slate-400 hover:text-slate-700 dark:hover:text-white text-lg" aria-label="Close">&times;</button>
+            </div>
+            <form onsubmit="handleCreateInvite(event)" class="space-y-3">
+                <div>
+                    <label for="inviteEmail" class="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Email (optional, locks the link to this person)</label>
+                    <input id="inviteEmail" type="email" maxlength="254" placeholder="teammate@example.com" class="w-full mt-1 px-3.5 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500">
+                </div>
+                <div>
+                    <label for="inviteRole" class="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Role</label>
+                    <select id="inviteRole" class="w-full mt-1 px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white">
+                        <option value="agent">Agent: inbox and sending</option>
+                        <option value="admin">Admin: manage everything except deleting</option>
+                    </select>
+                </div>
+                <p class="text-[11px] text-slate-500 dark:text-slate-400">You'll get a link to send them (WhatsApp, email, anything). It works once and expires in 7 days.</p>
+                <div class="flex justify-end gap-2">
+                    <button type="button" onclick="closeModal('inviteModal')" class="px-4 py-2 text-xs text-slate-500">Cancel</button>
+                    <button type="submit" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Create invite link</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- MODAL: SHOW-ONCE SECRET (API key, invite link, temporary password) -->
+    <div id="secretModal" class="hidden fixed inset-0 z-[80] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="glass-panel max-w-md w-full p-6 rounded-3xl space-y-4">
+            <h4 id="secretModalTitle" class="text-sm font-bold text-slate-900 dark:text-white">Copy this now</h4>
+            <p id="secretModalText" class="text-xs text-slate-500 dark:text-slate-400"></p>
+            <div class="flex items-center gap-2">
+                <input id="secretModalValue" readonly class="flex-1 px-3 py-2 text-xs font-mono bg-slate-100 dark:bg-slate-950/60 border border-slate-200 dark:border-white/10 rounded-xl text-slate-900 dark:text-white">
+                <button onclick="copySecret()" id="secretCopyBtn" class="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Copy</button>
+            </div>
+            <div class="flex justify-end">
+                <button onclick="closeModal('secretModal')" class="px-4 py-2 text-xs font-bold text-slate-600 dark:text-slate-300">Done</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- MODAL: PROFILE & PASSWORD -->
+    <div id="profileModal" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="glass-panel max-w-sm w-full p-6 rounded-3xl space-y-4">
+            <div class="flex items-center justify-between">
+                <h4 class="text-sm font-bold text-slate-900 dark:text-white">Your Profile</h4>
+                <button onclick="closeModal('profileModal')" class="text-slate-400 hover:text-slate-700 dark:hover:text-white text-lg" aria-label="Close">&times;</button>
+            </div>
+            <form onsubmit="saveProfileName(event)" class="space-y-2">
+                <label for="profileName" class="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Name</label>
+                <div class="flex gap-2">
+                    <input id="profileName" maxlength="60" class="flex-1 px-3.5 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white">
+                    <button type="submit" class="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Save</button>
+                </div>
+            </form>
+            <form onsubmit="changePassword(event)" class="space-y-2 pt-3 border-t border-slate-200 dark:border-white/10">
+                <p class="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Change password</p>
+                <input id="pwCurrent" type="password" autocomplete="current-password" required placeholder="Current password" class="w-full px-3.5 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white">
+                <input id="pwNew" type="password" autocomplete="new-password" required minlength="8" placeholder="New password (8+ characters)" class="w-full px-3.5 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-white">
+                <p id="pwResult" class="text-[11px]"></p>
+                <div class="flex justify-end">
+                    <button type="submit" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Change password</button>
+                </div>
+            </form>
+        </div>
     </div>
 
     <!-- MODAL: NEW CAMPAIGN (WITH CSV FILE UPLOAD) -->

@@ -1,27 +1,68 @@
 const { Client, LocalAuth, MessageMedia, Location, Poll } = require('whatsapp-web.js');
-const qrcodeTerminal = require('qrcode-terminal');
 const QRCode = require('qrcode');
+const axios = require('axios');
+const mime = require('mime-types');
 const fs = require('fs');
 const path = require('path');
 const config = require('./config');
-const logger = require('./utils/logger');
 const phoneUtils = require('./utils/phone');
-const queue = require('./queue');
-const webhooks = require('./webhooks');
-const responder = require('./responder');
+const { assertSafeUrl } = require('./utils/urlSafety');
 
+const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
+
+/**
+ * One WhatsApp Web session (one Chromium instance) per workspace.
+ *
+ * States: IDLE (no browser running) -> STARTING -> QR -> AUTHENTICATING -> CONNECTED.
+ * A QR code that nobody scans eventually returns the gateway to IDLE so an
+ * unlinked workspace doesn't hold a browser open forever.
+ */
 class WhatsAppGateway {
-    constructor() {
+    /** @param {object} ctx workspace runtime (id, legacy, logger, emit, queue, webhooks, responder) */
+    constructor(ctx) {
+        this.ctx = ctx;
+        this.logger = ctx.logger;
         this.client = null;
+        this.state = 'IDLE';
         this.isReady = false;
-        this.isAuthenticating = false;
         this.latestQrRaw = null;
         this.latestQrDataUrl = null;
         this.clientInfo = null;
-        this.eventEmitter = null;
         this.reconnectTimer = null;
         this.reconnectAttempts = 0;
         this.shuttingDown = false;
+        this.lastError = null;
+    }
+
+    /** The upgraded workspace keeps the original `.wwebjs_auth/session` folder so its phone stays linked. */
+    get clientId() {
+        return this.ctx.legacy ? undefined : this.ctx.id;
+    }
+
+    get sessionDir() {
+        return path.join(config.AUTH_DIR, this.clientId ? `session-${this.clientId}` : 'session');
+    }
+
+    hasSavedSession() {
+        return fs.existsSync(this.sessionDir);
+    }
+
+    emit(event, data) {
+        if (this.ctx.emit) this.ctx.emit(event, data);
+    }
+
+    dispatch(event, data) {
+        if (this.ctx.webhooks) this.ctx.webhooks.dispatch(event, data);
+    }
+
+    setState(state) {
+        this.state = state;
+        this.isReady = state === 'CONNECTED';
+        if (state !== 'QR') {
+            this.latestQrRaw = null;
+            this.latestQrDataUrl = null;
+        }
+        this.emit('session:status', this.getStatus());
     }
 
     /** Destroys the current Chromium-backed client (bounded wait) so its profile lock is released. */
@@ -35,7 +76,7 @@ class WhatsAppGateway {
         await Promise.race([
             old.destroy(),
             new Promise((_, reject) => setTimeout(() => reject(new Error('destroy timeout')), 6000))
-        ]).catch(err => logger.warn('Gateway', `Previous client teardown: ${err.message}`));
+        ]).catch(err => this.logger.warn('Gateway', `Previous client teardown: ${err.message}`));
     }
 
     /** Reconnect with backoff (5s, 10s, 20s ... max 5 min). Only one reconnect is ever pending. */
@@ -43,44 +84,44 @@ class WhatsAppGateway {
         if (this.shuttingDown || this.reconnectTimer) return;
         const delay = Math.min(5000 * Math.pow(2, this.reconnectAttempts), 5 * 60 * 1000);
         this.reconnectAttempts++;
-        logger.info('Gateway', `Reconnecting in ${Math.round(delay / 1000)}s (attempt ${this.reconnectAttempts})...`);
+        this.setState('RECONNECTING');
+        this.logger.info('Gateway', `Reconnecting in ${Math.round(delay / 1000)}s (attempt ${this.reconnectAttempts})...`);
         this.reconnectTimer = setTimeout(async () => {
             this.reconnectTimer = null;
             try {
                 await this.destroyClient();
                 if (!this.shuttingDown) this.initialize();
             } catch (e) {
-                logger.error('Gateway', 'Auto-reconnect handler error:', e.message);
+                this.logger.error('Gateway', 'Auto-reconnect handler error:', e.message);
                 this.scheduleReconnect();
             }
         }, delay);
     }
 
-    /** Graceful stop for SIGINT/SIGTERM: closes Chromium cleanly so the saved session isn't corrupted. */
+    /** Stops the browser but keeps the saved session (used for shutdown and "stop" by an admin). */
     async shutdown() {
         this.shuttingDown = true;
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
         }
-        this.isReady = false;
         await this.destroyClient();
+        this.setState('IDLE');
     }
 
-    setEventEmitter(emitter) {
-        this.eventEmitter = emitter;
-        queue.setEventEmitter(emitter);
-        webhooks.setEventEmitter(emitter);
-    }
-
-    emit(event, data) {
-        if (this.eventEmitter) {
-            this.eventEmitter(event, data);
-        }
+    /** Starts the browser if it is not running. Returns false when it was already running. */
+    start() {
+        if (this.client || this.reconnectTimer) return false;
+        this.shuttingDown = false;
+        this.reconnectAttempts = 0;
+        this.initialize();
+        return true;
     }
 
     initialize() {
-        logger.info('Gateway', 'Initializing WhatsApp Client instance...');
+        if (this.client) return;
+        this.logger.info('Gateway', 'Initializing WhatsApp Client instance...');
+        this.lastError = null;
 
         const puppeteerOptions = {
             headless: config.HEADLESS,
@@ -95,120 +136,107 @@ class WhatsAppGateway {
                 '--disable-extensions'
             ]
         };
-
         if (config.PUPPETEER_EXECUTABLE_PATH) {
             puppeteerOptions.executablePath = config.PUPPETEER_EXECUTABLE_PATH;
         }
 
+        const authOptions = { dataPath: config.AUTH_DIR };
+        if (this.clientId) authOptions.clientId = this.clientId;
+
         this.client = new Client({
-            authStrategy: new LocalAuth({ dataPath: config.AUTH_DIR }),
-            puppeteer: puppeteerOptions
+            authStrategy: new LocalAuth(authOptions),
+            puppeteer: puppeteerOptions,
+            qrMaxRetries: config.QR_MAX_RETRIES
         });
 
-        // Initialize queue and responder with this client
-        queue.setClientGetter(() => this.client);
-        responder.init(this, queue);
+        this.setState('STARTING');
+        this.bindEvents(this.client);
 
-        this.bindEvents();
-
-        this.client.initialize().catch(err => {
-            logger.error('Gateway', 'Initialization error:', err.message || err);
+        const client = this.client;
+        client.initialize().catch(err => {
+            if (this.client !== client) return; // a newer client replaced this one
+            this.lastError = err.message || String(err);
+            this.logger.error('Gateway', 'Initialization error:', this.lastError);
             this.scheduleReconnect();
         });
     }
 
-    bindEvents() {
-        this.client.on('qr', async (qr) => {
-            this.isReady = false;
-            this.isAuthenticating = false;
+    bindEvents(client) {
+        client.on('qr', async (qr) => {
             this.latestQrRaw = qr;
-
             try {
                 this.latestQrDataUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 8 });
             } catch (err) {
-                logger.error('Gateway', 'Failed to generate QR Data URL:', err.message);
+                this.logger.error('Gateway', 'Failed to generate QR Data URL:', err.message);
             }
-
-            logger.info('Gateway', 'QR Code generated. Scan with WhatsApp app.');
-            qrcodeTerminal.generate(qr, { small: true });
-
+            this.state = 'QR';
+            this.isReady = false;
+            this.logger.info('Gateway', 'QR Code generated. Scan with WhatsApp app.');
             this.emit('session:qr', { qr: this.latestQrDataUrl, raw: qr });
-            webhooks.dispatch('session:qr', { hasQr: true });
+            this.emit('session:status', this.getStatus());
+            this.dispatch('session:qr', { hasQr: true });
         });
 
-        this.client.on('authenticated', () => {
-            logger.info('Gateway', 'WhatsApp session authenticated. Restoring state...');
-            this.isAuthenticating = true;
-            this.latestQrRaw = null;
-            this.latestQrDataUrl = null;
+        client.on('authenticated', () => {
+            this.logger.info('Gateway', 'WhatsApp session authenticated. Restoring state...');
+            this.setState('AUTHENTICATING');
             this.emit('session:authenticated', { message: 'Restoring saved session...' });
         });
 
-        this.client.on('ready', async () => {
-            this.isReady = true;
+        client.on('ready', async () => {
             this.reconnectAttempts = 0;
-            this.isAuthenticating = false;
-            this.latestQrRaw = null;
-            this.latestQrDataUrl = null;
 
-            // Fetch device details
-            let info = {
-                pushname: 'WhatsApp User',
-                phone: null,
-                wid: null,
-                platform: 'WhatsApp Web'
-            };
-
+            const info = { pushname: 'WhatsApp User', phone: null, wid: null, platform: 'WhatsApp Web' };
             try {
-                if (this.client.info) {
-                    info.pushname = this.client.info.pushname || 'WhatsApp User';
-                    info.phone = this.client.info.wid ? phoneUtils.cleanPhoneFromJid(this.client.info.wid.user) : null;
-                    info.wid = this.client.info.wid?._serialized || null;
-                    info.platform = this.client.info.platform || 'WhatsApp Web';
+                if (client.info) {
+                    info.pushname = client.info.pushname || 'WhatsApp User';
+                    info.phone = client.info.wid ? phoneUtils.cleanPhoneFromJid(client.info.wid.user) : null;
+                    info.wid = client.info.wid?._serialized || null;
+                    info.platform = client.info.platform || 'WhatsApp Web';
                 }
             } catch (_) {}
-
             this.clientInfo = info;
 
-            // Check and set session start for anti-ban warmup
-            if (!fs.existsSync(config.SESSION_START_FILE)) {
-                queue.recordSessionStart();
-            }
+            const { queue } = this.ctx;
+            if (!queue.hasSessionStart()) queue.recordSessionStart();
 
             const age = queue.getSessionAgeHours();
-            logger.success('Gateway', `WhatsApp Gateway is READY! Connected as: ${info.pushname} (+${info.phone || 'unknown'})`);
-            logger.antiBan(`Session age: ${age > 999 ? 'Unknown' : age.toFixed(1) + 'h'}. Rate profile: ${queue.getInterMessageDelay().label}`);
+            this.logger.success('Gateway', `WhatsApp Gateway is READY! Connected as: ${info.pushname} (+${info.phone || 'unknown'})`);
+            this.logger.antiBan(`Session age: ${age >= 999 ? 'Unknown' : age.toFixed(1) + 'h'}. Rate profile: ${queue.getInterMessageDelay().label}`);
 
+            this.setState('CONNECTED');
             this.emit('session:ready', { ready: true, clientInfo: this.clientInfo });
-            webhooks.dispatch('session:ready', { clientInfo: this.clientInfo });
+            this.dispatch('session:ready', { clientInfo: this.clientInfo });
         });
 
-        this.client.on('auth_failure', (msg) => {
-            logger.error('Gateway', 'Authentication failure:', msg);
-            this.isReady = false;
-            this.isAuthenticating = false;
-            this.latestQrRaw = null;
-            this.latestQrDataUrl = null;
+        client.on('auth_failure', (msg) => {
+            this.logger.error('Gateway', 'Authentication failure:', msg);
+            this.lastError = String(msg || 'Authentication failure');
+            this.setState('STARTING');
             this.emit('session:auth_failure', { error: msg });
-            webhooks.dispatch('session:auth_failure', { error: msg });
+            this.dispatch('session:auth_failure', { error: msg });
         });
 
-        this.client.on('disconnected', (reason) => {
-            logger.warn('Gateway', `WhatsApp disconnected: ${reason}`);
-            this.isReady = false;
-            this.isAuthenticating = false;
-            this.latestQrRaw = null;
-            this.latestQrDataUrl = null;
+        client.on('disconnected', async (reason) => {
+            if (this.client !== client) return;
+            const why = String(reason || '');
+            this.logger.warn('Gateway', `WhatsApp disconnected: ${why}`);
             this.clientInfo = null;
+            this.emit('session:disconnected', { reason: why });
+            this.dispatch('session:disconnected', { reason: why });
 
-            this.emit('session:disconnected', { reason });
-            webhooks.dispatch('session:disconnected', { reason });
-
-            // Tear down the dead browser first, then reconnect with backoff
+            // Nobody scanned the QR, or the phone unlinked this device: free the browser and wait
+            // for someone to click "Link WhatsApp" instead of reconnecting forever.
+            if (/max qrcode retries/i.test(why) || why === 'LOGOUT') {
+                this.lastError = why === 'LOGOUT' ? 'The phone unlinked this device.' : 'The QR code expired before it was scanned.';
+                await this.destroyClient();
+                this.setState('IDLE');
+                return;
+            }
             this.scheduleReconnect();
         });
 
-        this.client.on('message', async (msg) => {
+        client.on('message', async (msg) => {
             try {
                 const senderPhone = phoneUtils.cleanPhoneFromJid(msg.from);
                 const isGroup = Boolean(msg.from && msg.from.endsWith('@g.us'));
@@ -226,19 +254,18 @@ class WhatsAppGateway {
                     fromMe: msg.fromMe
                 };
 
-                logger.info('Message', `Incoming ${isGroup ? 'Group' : 'Direct'} message from +${senderPhone}: "${(msg.body || '').substring(0, 40)}"`);
+                this.logger.info('Message', `Incoming ${isGroup ? 'Group' : 'Direct'} message from +${senderPhone}: "${(msg.body || '').substring(0, 40)}"`);
 
                 this.emit('message:received', messagePayload);
-                webhooks.dispatch('message:received', messagePayload);
+                this.dispatch('message:received', messagePayload);
 
-                // Auto-responder check
-                await responder.handleIncomingMessage(msg);
+                await this.ctx.responder.handleIncomingMessage(msg);
             } catch (err) {
-                logger.error('Message', 'Error processing incoming message:', err.message);
+                this.logger.error('Message', 'Error processing incoming message:', err.message);
             }
         });
 
-        this.client.on('message_ack', (msg, ack) => {
+        client.on('message_ack', (msg, ack) => {
             try {
                 const rawId = msg?.id?.id || null;
                 const serializedId = msg?.id?._serialized || null;
@@ -250,41 +277,46 @@ class WhatsAppGateway {
                 if (ack === 3 || ack === 4) status = 'read';
                 if (ack === -1) status = 'failed';
 
-                logger.info('Ack', `ACK Msg: ${messageId}, Phone: ${phone}, Ack: ${ack}, Status: ${status}`);
+                this.logger.info('Ack', `ACK Msg: ${messageId}, Phone: ${phone}, Ack: ${ack}, Status: ${status}`);
 
                 const ackPayload = {
                     message_id: messageId,
                     serialized_id: serializedId,
                     raw_id: rawId,
-                    phone: phone,
-                    ack: ack,
-                    status: status,
+                    phone,
+                    ack,
+                    status,
                     timestamp: Date.now()
                 };
 
                 this.emit('message:ack', ackPayload);
-                // Dispatch backward-compatible webhook to Laravel and configured destinations
-                webhooks.dispatch('message:ack', ackPayload);
+                this.dispatch('message:ack', ackPayload);
             } catch (err) {
-                logger.error('Ack', 'Error processing message_ack event:', err.message);
+                this.logger.error('Ack', 'Error processing message_ack event:', err.message);
             }
         });
 
-        this.client.on('message_revoke_everyone', (after, before) => {
+        client.on('message_revoke_everyone', (after, before) => {
             const payload = {
                 message_id: after?.id?._serialized || after?.id?.id,
                 before_body: before?.body || null
             };
             this.emit('message:revoked', payload);
-            webhooks.dispatch('message:revoked', payload);
+            this.dispatch('message:revoked', payload);
         });
+    }
+
+    requireReady() {
+        if (!this.isReady || !this.client) {
+            throw new Error('WhatsApp is not connected for this workspace. Link a phone from the dashboard first.');
+        }
     }
 
     async resolveTargetJid(recipient) {
         if (!recipient) return '';
         const raw = String(recipient).trim();
 
-        // If it's already a group or user JID
+        // Already a group or user JID
         if (raw.endsWith('@g.us') || raw.endsWith('@c.us') || raw.endsWith('@s.whatsapp.net') || raw.endsWith('@lid')) {
             return raw.replace('@s.whatsapp.net', '@c.us');
         }
@@ -293,10 +325,9 @@ class WhatsAppGateway {
         if (phoneUtils.isUsername(raw)) {
             const cleanUser = phoneUtils.normalizeUsername(raw);
 
-            // 1. Search in loaded contacts
             try {
                 const contacts = await this.client.getContacts().catch(() => []);
-                const found = contacts.find(c => 
+                const found = contacts.find(c =>
                     (c.username && c.username.toLowerCase() === cleanUser) ||
                     (c.id && c.id.user && c.id.user.toLowerCase() === cleanUser) ||
                     (c.pushname && c.pushname.toLowerCase() === cleanUser)
@@ -306,13 +337,12 @@ class WhatsAppGateway {
                 }
             } catch (_) {}
 
-            // 2. Query WhatsApp Web internal Store in page context
             if (this.client && this.client.pupPage) {
                 try {
                     const resolvedWid = await this.client.pupPage.evaluate(async (uname) => {
                         if (window.Store) {
                             if (window.Store.Contact && window.Store.Contact.models) {
-                                const c = window.Store.Contact.models.find(m => 
+                                const c = window.Store.Contact.models.find(m =>
                                     (m.username && m.username.toLowerCase() === uname) ||
                                     (m.attributes && m.attributes.username && m.attributes.username.toLowerCase() === uname) ||
                                     (m.verifiedName && m.verifiedName.toLowerCase() === uname)
@@ -334,7 +364,6 @@ class WhatsAppGateway {
                 } catch (_) {}
             }
 
-            // 3. Fallback: try getNumberId or username JID
             try {
                 if (typeof this.client.getNumberId === 'function') {
                     const id = await this.client.getNumberId(cleanUser);
@@ -345,7 +374,7 @@ class WhatsAppGateway {
             return `${cleanUser}@c.us`;
         }
 
-        // Standard Phone number resolution
+        // Standard phone number resolution
         const cleanPhone = phoneUtils.normalizePhoneNumber(raw);
         let targetJid = `${cleanPhone}@c.us`;
         try {
@@ -361,7 +390,7 @@ class WhatsAppGateway {
 
     async emulateTyping(targetJid, durationMs) {
         try {
-            let chat = await this.client.getChatById(targetJid).catch(() => null);
+            const chat = await this.client.getChatById(targetJid).catch(() => null);
             if (chat && typeof chat.sendStateTyping === 'function') {
                 await chat.sendStateTyping().catch(() => {});
                 await new Promise(r => setTimeout(r, durationMs));
@@ -369,22 +398,26 @@ class WhatsAppGateway {
                 return;
             }
         } catch (_) {}
-        // Fallback delay if chat typing state fails
         await new Promise(r => setTimeout(r, Math.min(durationMs, 5000)));
     }
 
     async sendTextMessage(to, message, options = {}) {
-        if (!this.isReady) {
-            throw new Error('WhatsApp client is not connected. Please scan the QR code first.');
-        }
+        this.requireReady();
 
         const targetJid = await this.resolveTargetJid(to);
-        const typingDuration = queue.calculateTypingDuration(message);
+        const typingDuration = this.ctx.queue.calculateTypingDuration(message);
 
-        logger.antiBan(`Emulating typing for ${(typingDuration / 1000).toFixed(1)}s to ${to}`);
+        this.logger.antiBan(`Emulating typing for ${(typingDuration / 1000).toFixed(1)}s to ${to}`);
         await this.emulateTyping(targetJid, typingDuration);
 
-        const response = await this.client.sendMessage(targetJid, message, options);
+        // Only plain, known-safe send options are passed through from API callers
+        const safeOptions = {};
+        if (options && typeof options === 'object') {
+            if (typeof options.linkPreview === 'boolean') safeOptions.linkPreview = options.linkPreview;
+            if (typeof options.quotedMessageId === 'string') safeOptions.quotedMessageId = options.quotedMessageId;
+        }
+
+        const response = await this.client.sendMessage(targetJid, String(message), safeOptions);
         const messageId = response?.id?._serialized || response?.id?.id || 'sent_' + Date.now();
 
         return {
@@ -396,42 +429,64 @@ class WhatsAppGateway {
         };
     }
 
-    async sendMediaMessage(to, mediaSource, filename = 'attachment', mimetype = null, caption = '', isVoice = false) {
-        if (!this.isReady) {
-            throw new Error('WhatsApp client is not connected.');
+    /** Downloads a remote file, re-checking every redirect hop against the URL safety rules. */
+    async fetchMedia(rawUrl, filename) {
+        const allowPrivate = this.ctx.allowPrivateUrls ? this.ctx.allowPrivateUrls() : true;
+        let url = String(rawUrl);
+        for (let hop = 0; hop < 4; hop++) {
+            await assertSafeUrl(url, { allowPrivate });
+            const res = await axios.get(url, {
+                responseType: 'arraybuffer',
+                maxRedirects: 0,
+                timeout: 30000,
+                maxContentLength: MAX_MEDIA_BYTES,
+                validateStatus: () => true
+            });
+            if (res.status >= 300 && res.status < 400 && res.headers.location) {
+                url = new URL(res.headers.location, url).toString();
+                continue;
+            }
+            if (res.status < 200 || res.status >= 300) throw new Error(`Media download failed with HTTP ${res.status}`);
+            const urlName = decodeURIComponent(path.basename(new URL(url).pathname)) || 'attachment';
+            const type = String(res.headers['content-type'] || '').split(';')[0].trim()
+                || mime.lookup(urlName) || 'application/octet-stream';
+            return new MessageMedia(type, Buffer.from(res.data).toString('base64'), filename && filename !== 'attachment' ? filename : urlName);
         }
+        throw new Error('Too many redirects while downloading media');
+    }
+
+    /**
+     * @param {string|{path: string}} mediaSource http(s) URL or data: URL from API callers,
+     *        or `{ path }` for a file BotsApp itself saved (uploads). Plain strings are never
+     *        treated as local paths, so API callers cannot read files from the server's disk.
+     */
+    async sendMediaMessage(to, mediaSource, filename = 'attachment', mimetype = null, caption = '', isVoice = false) {
+        this.requireReady();
 
         const targetJid = await this.resolveTargetJid(to);
         let media = null;
 
-        if (typeof mediaSource === 'string') {
-            if (mediaSource.startsWith('http://') || mediaSource.startsWith('https://')) {
-                media = await MessageMedia.fromUrl(mediaSource, { unsafeMime: true });
+        if (mediaSource && typeof mediaSource === 'object' && typeof mediaSource.path === 'string') {
+            const data = fs.readFileSync(mediaSource.path).toString('base64');
+            media = new MessageMedia(mimetype || mime.lookup(filename) || 'application/octet-stream', data, filename);
+        } else if (typeof mediaSource === 'string') {
+            if (/^https?:\/\//i.test(mediaSource)) {
+                media = await this.fetchMedia(mediaSource, filename);
             } else if (mediaSource.startsWith('data:')) {
-                // Base64 Data URL
-                const matches = mediaSource.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-                if (matches) {
-                    media = new MessageMedia(matches[1], matches[2], filename);
-                }
-            } else if (fs.existsSync(mediaSource)) {
-                media = MessageMedia.fromFilePath(mediaSource);
+                const matches = mediaSource.match(/^data:([A-Za-z0-9.+\/-]+);base64,(.+)$/);
+                if (matches) media = new MessageMedia(matches[1], matches[2], filename);
             }
         } else if (Buffer.isBuffer(mediaSource)) {
             media = new MessageMedia(mimetype || 'application/octet-stream', mediaSource.toString('base64'), filename);
         }
 
         if (!media) {
-            throw new Error('Invalid media source or file could not be read.');
+            throw new Error('Invalid media source. Upload a file, or pass an http(s) URL or a base64 data URL.');
         }
+        if (filename && !media.filename) media.filename = filename;
 
-        if (filename && !media.filename) {
-            media.filename = filename;
-        }
-
-        const sendOptions = { caption };
-        if (isVoice) {
-            sendOptions.sendAudioAsVoice = true;
-        }
+        const sendOptions = { caption: String(caption || '') };
+        if (isVoice) sendOptions.sendAudioAsVoice = true;
 
         await this.emulateTyping(targetJid, 4000);
         const response = await this.client.sendMessage(targetJid, media, sendOptions);
@@ -446,7 +501,7 @@ class WhatsAppGateway {
     }
 
     async sendLocationMessage(to, latitude, longitude, description = '') {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const targetJid = await this.resolveTargetJid(to);
         const location = new Location(parseFloat(latitude), parseFloat(longitude), description);
         const response = await this.client.sendMessage(targetJid, location);
@@ -455,16 +510,16 @@ class WhatsAppGateway {
     }
 
     async sendPollMessage(to, title, options, allowMultipleAnswers = false) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const targetJid = await this.resolveTargetJid(to);
-        const poll = new Poll(title, options, { allowMultipleAnswers });
+        const poll = new Poll(title, options, { allowMultipleAnswers: Boolean(allowMultipleAnswers) });
         const response = await this.client.sendMessage(targetJid, poll);
         const messageId = response?.id?._serialized || response?.id?.id;
         return { success: true, message: 'Poll sent successfully', message_id: messageId };
     }
 
     async sendContactMessage(to, contactCard) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const targetJid = await this.resolveTargetJid(to);
         const contactJid = await this.resolveTargetJid(contactCard.phone);
         const contact = await this.client.getContactById(contactJid).catch(() => null);
@@ -479,7 +534,7 @@ class WhatsAppGateway {
     }
 
     async reactToMessage(messageId, emoji) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const msg = await this.client.getMessageById(messageId).catch(() => null);
         if (!msg) throw new Error('Message not found');
         await msg.react(emoji);
@@ -487,10 +542,10 @@ class WhatsAppGateway {
     }
 
     async deleteMessage(messageId, everyone = true) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const msg = await this.client.getMessageById(messageId).catch(() => null);
         if (!msg) throw new Error('Message not found');
-        await msg.delete(everyone);
+        await msg.delete(Boolean(everyone));
         return { success: true, message: 'Message deleted' };
     }
 
@@ -508,9 +563,8 @@ class WhatsAppGateway {
                 let isFound = false;
                 let finalJid = null;
 
-                // Search contacts
                 const contacts = await this.client.getContacts().catch(() => []);
-                const found = contacts.find(c => 
+                const found = contacts.find(c =>
                     (c.username && c.username.toLowerCase() === cleanUser) ||
                     (c.id && c.id.user && c.id.user.toLowerCase() === cleanUser)
                 );
@@ -519,12 +573,11 @@ class WhatsAppGateway {
                     finalJid = found.id?._serialized || `${cleanUser}@c.us`;
                 }
 
-                // Query in page context
                 if (!isFound && this.client && this.client.pupPage) {
                     const resolved = await this.client.pupPage.evaluate(async (uname) => {
                         if (window.Store) {
                             if (window.Store.Contact && window.Store.Contact.models) {
-                                const c = window.Store.Contact.models.find(m => 
+                                const c = window.Store.Contact.models.find(m =>
                                     (m.username && m.username.toLowerCase() === uname) ||
                                     (m.attributes && m.attributes.username && m.attributes.username.toLowerCase() === uname)
                                 );
@@ -551,8 +604,8 @@ class WhatsAppGateway {
                     username: cleanUser,
                     exists: isFound,
                     jid: finalJid || `${cleanUser}@c.us`,
-                    message: isFound 
-                        ? `Username @${cleanUser} is verified and registered on WhatsApp.` 
+                    message: isFound
+                        ? `Username @${cleanUser} is verified and registered on WhatsApp.`
                         : `Username @${cleanUser} was not found on WhatsApp.`
                 };
             } catch (err) {
@@ -574,7 +627,6 @@ class WhatsAppGateway {
             let isRegistered = false;
             let finalJid = jid;
 
-            // Strategy 1: getNumberId
             if (typeof this.client.getNumberId === 'function') {
                 const numberId = await this.client.getNumberId(clean).catch(() => null);
                 if (numberId) {
@@ -583,12 +635,10 @@ class WhatsAppGateway {
                 }
             }
 
-            // Strategy 2: isRegisteredUser
             if (!isRegistered && typeof this.client.isRegisteredUser === 'function') {
                 isRegistered = await this.client.isRegisteredUser(jid).catch(() => false);
             }
 
-            // Strategy 3: getContactById
             if (!isRegistered) {
                 const contact = await this.client.getContactById(jid).catch(() => null);
                 if (contact && (contact.isWAContact || contact.isUser)) {
@@ -603,8 +653,8 @@ class WhatsAppGateway {
                 phone: clean,
                 exists: Boolean(isRegistered),
                 jid: finalJid,
-                message: isRegistered 
-                    ? `Phone number +${clean} is registered on WhatsApp.` 
+                message: isRegistered
+                    ? `Phone number +${clean} is registered on WhatsApp.`
                     : `Phone number +${clean} is NOT registered on WhatsApp.`
             };
         } catch (err) {
@@ -640,7 +690,6 @@ class WhatsAppGateway {
             }
 
             if (!targetMsg) {
-                // Find most recent message sent by bot
                 targetMsg = [...messages].reverse().find(m => m.fromMe === true);
             }
 
@@ -660,8 +709,8 @@ class WhatsAppGateway {
                 phone: clean,
                 found_message: true,
                 message_id: targetMsg.id?._serialized || targetMsg.id?.id,
-                ack: ack,
-                status: status,
+                ack,
+                status,
                 delivered: ack >= 2,
                 read: ack >= 3,
                 timestamp: targetMsg.timestamp
@@ -696,9 +745,9 @@ class WhatsAppGateway {
     }
 
     async getChats(limit = 30) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const rawChats = await this.client.getChats();
-        const sorted = rawChats.slice(0, limit).map(c => ({
+        return rawChats.slice(0, limit).map(c => ({
             id: c.id._serialized,
             name: c.name || c.id.user,
             isGroup: c.isGroup,
@@ -711,11 +760,10 @@ class WhatsAppGateway {
                 fromMe: c.lastMessage.fromMe
             } : null
         }));
-        return sorted;
     }
 
     async getChatMessages(chatId, limit = 40) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const chat = await this.client.getChatById(chatId);
         if (!chat) throw new Error('Chat not found');
         const msgs = await chat.fetchMessages({ limit });
@@ -733,7 +781,7 @@ class WhatsAppGateway {
     }
 
     async searchMessages(query, options = {}) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const cleanQuery = String(query || '').trim();
         if (!cleanQuery) return [];
 
@@ -741,10 +789,7 @@ class WhatsAppGateway {
             limit: options.limit ? parseInt(options.limit, 10) : 30,
             page: options.page ? parseInt(options.page, 10) : 1
         };
-
-        if (options.chatId) {
-            searchOpts.chatId = options.chatId;
-        }
+        if (options.chatId) searchOpts.chatId = options.chatId;
 
         try {
             const msgs = await this.client.searchMessages(cleanQuery, searchOpts);
@@ -760,13 +805,13 @@ class WhatsAppGateway {
                 chatId: m.fromMe ? m.to : m.from
             }));
         } catch (err) {
-            logger.warn('searchMessages error: ' + err.message);
+            this.logger.warn('Search', 'searchMessages error: ' + err.message);
             return [];
         }
     }
 
     async markChatRead(chatId) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const chat = await this.client.getChatById(chatId);
         if (chat && typeof chat.sendSeen === 'function') {
             await chat.sendSeen();
@@ -776,7 +821,7 @@ class WhatsAppGateway {
     }
 
     async getContacts() {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const contacts = await this.client.getContacts();
         return contacts
             .filter(c => c.isWAContact && !c.isGroup)
@@ -789,27 +834,25 @@ class WhatsAppGateway {
     }
 
     async getGroups() {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const chats = await this.client.getChats();
-        const groups = chats.filter(c => c.isGroup).map(g => ({
+        return chats.filter(c => c.isGroup).map(g => ({
             id: g.id._serialized,
             name: g.name,
             participantsCount: g.groupMetadata?.participants?.length || 0,
             desc: g.groupMetadata?.desc || '',
             owner: g.groupMetadata?.owner?._serialized || null
         }));
-        return groups;
     }
 
     async createGroup(title, participants) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const participantJids = participants.map(p => phoneUtils.toJid(p));
-        const result = await this.client.createGroup(title, participantJids);
-        return result;
+        return this.client.createGroup(title, participantJids);
     }
 
     async getGroupInvite(groupId) {
-        if (!this.isReady) throw new Error('WhatsApp client is not connected.');
+        this.requireReady();
         const chat = await this.client.getChatById(groupId);
         if (!chat || !chat.isGroup) throw new Error('Group not found');
         const code = await chat.getInviteCode();
@@ -817,46 +860,45 @@ class WhatsAppGateway {
     }
 
     async requestPairingCode(phoneNumber) {
-        if (!this.client) throw new Error('WhatsApp client is not initialized.');
+        if (!this.client || this.state !== 'QR') {
+            throw new Error('Click "Link WhatsApp" first and wait for the QR code, then request a pairing code.');
+        }
         const cleanPhone = phoneUtils.normalizePhoneNumber(phoneNumber);
         if (typeof this.client.requestPairingCode === 'function') {
             const code = await this.client.requestPairingCode(cleanPhone);
-            logger.info('Gateway', `Generated pairing code for +${cleanPhone}: ${code}`);
+            this.logger.info('Gateway', `Generated pairing code for +${cleanPhone}`);
             return { success: true, pairing_code: code };
         }
         throw new Error('Pairing code linking is not supported by current client version. Use QR scanning.');
     }
 
-    async resetSession() {
-        logger.warn('Gateway', 'Session reset initiated. Purging authentication tokens...');
-        this.isReady = false;
-        this.isAuthenticating = false;
-        this.latestQrRaw = null;
-        this.latestQrDataUrl = null;
-        this.clientInfo = null;
+    removeSessionFiles() {
+        if (!fs.existsSync(this.sessionDir)) return;
+        try {
+            fs.rmSync(this.sessionDir, { recursive: true, force: true });
+            this.logger.info('Gateway', 'Session directory purged.');
+        } catch (e) {
+            this.logger.warn('Gateway', `Notice clearing auth directory: ${e.message}`);
+        }
+    }
 
+    /** Unlinks the phone: stops the browser, deletes this workspace's session and starts a fresh QR. */
+    async resetSession() {
+        this.logger.warn('Gateway', 'Session reset initiated. Purging authentication tokens...');
+        this.clientInfo = null;
+        this.shuttingDown = true;
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
         }
         await this.destroyClient();
+        this.removeSessionFiles();
+        this.ctx.queue.resetSessionAge();
+        this.shuttingDown = false;
+        this.setState('IDLE');
 
-        // Remove auth directory
-        if (fs.existsSync(config.AUTH_DIR)) {
-            try {
-                fs.rmSync(config.AUTH_DIR, { recursive: true, force: true });
-                logger.info('Gateway', 'Session directory purged.');
-            } catch (e) {
-                logger.warn('Gateway', `Notice clearing auth directory: ${e.message}`);
-            }
-        }
-
-        // Reset session age & counters
-        queue.resetSessionAge();
-
-        // Re-initialize client
         setTimeout(() => {
-            this.initialize();
+            if (!this.shuttingDown) this.start();
         }, 1500);
 
         return {
@@ -865,26 +907,45 @@ class WhatsAppGateway {
         };
     }
 
+    /** Workspace deleted: stop the browser and delete its WhatsApp session from disk. */
+    async destroy() {
+        await this.shutdown();
+        this.removeSessionFiles();
+    }
+
     getStatus() {
-        const queueStats = queue.getStats();
+        const queueStats = this.ctx.queue ? this.ctx.queue.getStats() : {};
+        const hasQr = this.state === 'QR' && !!this.latestQrDataUrl;
+        // `state` keeps the v2 values (CONNECTED / AUTHENTICATING / INITIALIZING) for existing integrations;
+        // `session_state` is the detailed state (IDLE, STARTING, QR, AUTHENTICATING, CONNECTED, RECONNECTING).
+        const legacyState = this.state === 'CONNECTED' ? 'CONNECTED'
+            : this.state === 'AUTHENTICATING' ? 'AUTHENTICATING'
+                : this.state === 'IDLE' ? 'IDLE' : 'INITIALIZING';
+        let message;
+        if (this.state === 'CONNECTED') message = 'WhatsApp client is active and authenticated.';
+        else if (this.state === 'AUTHENTICATING') message = 'WhatsApp client is restoring session... Please wait a few seconds.';
+        else if (hasQr) message = 'QR code available. Scan with WhatsApp app.';
+        else if (this.state === 'IDLE') message = this.lastError || 'No phone linked yet. Click "Link WhatsApp" to show a QR code.';
+        else if (this.state === 'RECONNECTING') message = 'Connection lost. Reconnecting...';
+        else message = 'Starting WhatsApp engine... a QR code will appear shortly.';
+
         return {
             online: true,
             success: true,
+            workspace_id: this.ctx.id,
             authenticated: this.isReady,
-            state: this.isReady ? 'CONNECTED' : (this.isAuthenticating ? 'AUTHENTICATING' : 'INITIALIZING'),
-            hasQr: !!this.latestQrDataUrl,
-            qr: this.latestQrDataUrl,
-            rawQr: this.latestQrRaw,
+            state: legacyState,
+            session_state: this.state,
+            idle: this.state === 'IDLE',
+            has_saved_session: this.hasSavedSession(),
+            hasQr,
+            qr: hasQr ? this.latestQrDataUrl : null,
+            rawQr: hasQr ? this.latestQrRaw : null,
             client_info: this.clientInfo,
             ...queueStats,
-            message: this.isReady
-                ? 'WhatsApp client is active and authenticated.'
-                : (this.isAuthenticating 
-                    ? 'WhatsApp client is restoring session... Please wait a few seconds.' 
-                    : (this.latestQrDataUrl ? 'QR code available. Scan with WhatsApp app.' : 'WhatsApp client is initializing. Scan QR if prompt appears.'))
+            message
         };
     }
 }
 
-module.exports = new WhatsAppGateway();
-
+module.exports = WhatsAppGateway;

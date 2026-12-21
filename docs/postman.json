@@ -2,22 +2,34 @@
   "info": {
     "name": "BotsApp Gateway API",
     "_postman_id": "botsapp-v2-collection",
-    "description": "Postman Collection for BotsApp Enterprise WhatsApp Gateway",
+    "description": "Postman Collection for BotsApp. Set the baseUrl and apiKey collection variables; apiKey is your workspace API key from Team & Settings.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      { "key": "key", "value": "X-Api-Key", "type": "string" },
+      { "key": "value", "value": "{{apiKey}}", "type": "string" },
+      { "key": "in", "value": "header", "type": "string" }
+    ]
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:3001" },
+    { "key": "apiKey", "value": "YOUR_WORKSPACE_API_KEY" }
+  ],
   "item": [
     {
       "name": "Gateway Health & Status",
       "request": {
         "method": "GET",
-        "url": { "raw": "http://localhost:3001/api/status" }
+        "url": { "raw": "{{baseUrl}}/api/status" }
       }
     },
     {
       "name": "Get QR Code",
       "request": {
         "method": "GET",
-        "url": { "raw": "http://localhost:3001/api/qr" }
+        "url": { "raw": "{{baseUrl}}/api/qr" }
       }
     },
     {
@@ -29,7 +41,7 @@
           "mode": "raw",
           "raw": "{\n  \"phone\": \"233241234567\",\n  \"message\": \"Hello from BotsApp Gateway! 🚀\",\n  \"priority\": \"normal\"\n}"
         },
-        "url": { "raw": "http://localhost:3001/api/send" }
+        "url": { "raw": "{{baseUrl}}/api/send" }
       }
     },
     {
@@ -41,7 +53,7 @@
           "mode": "raw",
           "raw": "{\n  \"phone\": \"233241234567\",\n  \"mediaUrl\": \"https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=800\",\n  \"caption\": \"BotsApp Rich Media Attachment\"\n}"
         },
-        "url": { "raw": "http://localhost:3001/api/messages/media" }
+        "url": { "raw": "{{baseUrl}}/api/messages/media" }
       }
     },
     {
@@ -53,7 +65,7 @@
           "mode": "raw",
           "raw": "{\n  \"phone\": \"0241234567\"\n}"
         },
-        "url": { "raw": "http://localhost:3001/api/check-number" }
+        "url": { "raw": "{{baseUrl}}/api/check-number" }
       }
     },
     {
@@ -65,14 +77,14 @@
           "mode": "raw",
           "raw": "{\n  \"phone\": \"0241234567\",\n  \"message_id\": \"true_233241234567@c.us_...\"\n}"
         },
-        "url": { "raw": "http://localhost:3001/api/message-status" }
+        "url": { "raw": "{{baseUrl}}/api/message-status" }
       }
     },
     {
       "name": "Reset Session",
       "request": {
         "method": "POST",
-        "url": { "raw": "http://localhost:3001/api/reset" }
+        "url": { "raw": "{{baseUrl}}/api/reset" }
       }
     }
   ]

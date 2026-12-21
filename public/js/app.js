@@ -45,15 +45,34 @@ initTheme();
 // ===================================================================
 // 2. SOCKET.IO REAL-TIME SUBSCRIPTION
 // ===================================================================
-// Authenticated fetch: CSRF header on every call, bounce to sign-in when the session ends
+// Signed-in user, their workspaces, and the workspace this tab is working in
+let ME = null;            // { user, workspaces, can_create_workspace }
+let ACTIVE_WS = null;     // workspace id
+let ROLE = null;          // 'owner' | 'admin' | 'agent' in ACTIVE_WS
+let statusTimer = null;
+const WS_STORAGE_KEY = 'botsapp-ws';
+
+function storageGet(key) { try { return localStorage.getItem(key); } catch (_) { return null; } }
+function storageSet(key, value) { try { value == null ? localStorage.removeItem(key) : localStorage.setItem(key, value); } catch (_) {} }
+
+// Authenticated fetch: CSRF header + active workspace on every call, bounce to sign-in when the session ends
 (function installSecureFetch() {
     const nativeFetch = window.fetch.bind(window);
     window.fetch = async function (url, options = {}) {
         const opts = Object.assign({ credentials: 'same-origin' }, options);
-        opts.headers = Object.assign({ 'X-Requested-With': 'XMLHttpRequest' }, options.headers || {});
+        const extra = { 'X-Requested-With': 'XMLHttpRequest' };
+        if (ACTIVE_WS && String(url).startsWith('/api/')) extra['X-Workspace-Id'] = ACTIVE_WS;
+        opts.headers = Object.assign(extra, options.headers || {});
         const res = await nativeFetch(url, opts);
         if (res.status === 401 && !String(url).includes('/api/auth/')) {
             window.location.href = '/login.html';
+        } else if (res.status === 403 && ACTIVE_WS) {
+            // Removed from this workspace (or it was deleted) while the tab was open
+            const body = await res.clone().json().catch(() => ({}));
+            if (body.error === 'WORKSPACE_FORBIDDEN') {
+                storageSet(WS_STORAGE_KEY, null);
+                window.location.reload();
+            }
         }
         return res;
     };
@@ -64,24 +83,143 @@ async function logout() {
     window.location.href = '/login.html';
 }
 
-(async function bootSocket() {
+/** JSON helper for the account/team endpoints. Throws with the server's message on failure. */
+async function api(method, url, body) {
+    const opts = { method, headers: {} };
+    if (body !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.success === false) throw new Error(data.message || data.error || `Request failed (${res.status})`);
+    return data;
+}
+
+async function loadMe() {
+    ME = await api('GET', '/api/me');
+    return ME;
+}
+
+/** Encodes a value as a JS string literal that is safe inside an HTML on*="" attribute. */
+function jsArg(value) {
+    return escapeHtml(JSON.stringify(String(value == null ? '' : value)));
+}
+
+function applyRole() {
+    document.body.dataset.role = ROLE || 'agent';
+    document.body.dataset.instanceAdmin = ME && ME.user.isAdmin ? 'true' : 'false';
+    const u = ME ? ME.user : null;
+    if (u) {
+        const initials = (u.name || u.email || '?').split(/\s+/).map(p => p.charAt(0)).join('').slice(0, 2).toUpperCase();
+        document.getElementById('userInitials').textContent = initials || '?';
+        document.getElementById('userMenuName').textContent = u.name || '';
+        document.getElementById('userMenuEmail').textContent = u.email || '';
+        const ws = ME.workspaces.find(w => w.id === ACTIVE_WS);
+        document.getElementById('userMenuRole').textContent =
+            (ws ? `${ROLE} in ${ws.name}` : '') + (u.isAdmin ? ' · server admin' : '');
+    }
+}
+
+function renderWorkspaceSwitcher() {
+    const sel = document.getElementById('wsSwitcher');
+    if (!sel || !ME) return;
+    const options = ME.workspaces.map(w =>
+        `<option value="${escapeHtml(w.id)}" ${w.id === ACTIVE_WS ? 'selected' : ''}>${escapeHtml(w.name)}${w.role !== 'owner' ? ` (${escapeHtml(w.role)})` : ''}</option>`
+    );
+    if (ME.can_create_workspace) options.push('<option value="__new">+ New workspace…</option>');
+    sel.innerHTML = options.join('');
+}
+
+function handleWorkspaceSwitch(value) {
+    if (value === '__new') {
+        renderWorkspaceSwitcher(); // put the selection back
+        openCreateWorkspaceModal();
+        return;
+    }
+    if (value && value !== ACTIVE_WS) {
+        storageSet(WS_STORAGE_KEY, value);
+        window.location.reload(); // fresh socket room and state for the other workspace
+    }
+}
+
+function fillDocsOrigin() {
+    document.querySelectorAll('.js-origin').forEach(el => { el.textContent = window.location.origin; });
+}
+
+async function boot() {
     try {
         const st = await (await fetch('/api/auth/status')).json();
         if (!st.authenticated) {
             window.location.href = '/login.html';
             return;
         }
-        socket = io();
-        setupSocketListeners();
+        await loadMe();
     } catch (e) {
-        console.warn('Socket.io initialization warning:', e);
+        appendLog('error', 'System', 'Could not load your account: ' + e.message);
+        return;
     }
-})();
+
+    fillDocsOrigin();
+    if (!ME.workspaces.length) {
+        ROLE = null;
+        applyRole();
+        showOnboarding();
+        return;
+    }
+
+    const saved = storageGet(WS_STORAGE_KEY);
+    const active = ME.workspaces.find(w => w.id === saved) || ME.workspaces[0];
+    ACTIVE_WS = active.id;
+    ROLE = active.role;
+    storageSet(WS_STORAGE_KEY, ACTIVE_WS);
+    applyRole();
+    renderWorkspaceSwitcher();
+
+    socket = io({ auth: { workspaceId: ACTIVE_WS } });
+    setupSocketListeners();
+
+    fetchStatus();
+    statusTimer = setInterval(fetchStatus, 5000);
+    if (window.lucide) lucide.createIcons();
+}
+
+function showOnboarding() {
+    const overlay = document.getElementById('onboardingOverlay');
+    overlay.classList.remove('hidden');
+    if (!ME.can_create_workspace) {
+        document.getElementById('onboardingForm').classList.add('hidden');
+        document.getElementById('onboardingBlocked').classList.remove('hidden');
+    } else {
+        document.getElementById('onboardingName').focus();
+    }
+    if (window.lucide) lucide.createIcons();
+}
+
+async function handleOnboardingCreate(e) {
+    e.preventDefault();
+    const name = document.getElementById('onboardingName').value.trim();
+    try {
+        const data = await api('POST', '/api/workspaces', { name });
+        storageSet(WS_STORAGE_KEY, data.workspace.id);
+        window.location.reload();
+    } catch (err) {
+        alert(err.message);
+    }
+}
 
 function setupSocketListeners() {
     socket.on('connect', () => {
         appendLog('success', 'WebSocket', 'Connected to BotsApp live stream');
     });
+
+    socket.on('connect_error', (err) => {
+        if (/Unauthorized/.test(err.message)) window.location.href = '/login.html';
+        else if (/Forbidden/.test(err.message)) { storageSet(WS_STORAGE_KEY, null); window.location.reload(); }
+    });
+
+    // Role changed, removed from the workspace, or the workspace was deleted
+    socket.on('access:changed', () => window.location.reload());
 
     socket.on('session:status', (status) => renderStatus(status));
 
@@ -158,6 +296,8 @@ function switchTab(tabName) {
     if (tabName === 'campaigns') fetchCampaigns();
     if (tabName === 'autoresponder') fetchRules();
     if (tabName === 'webhooks') { fetchWebhooks(); fetchWebhookHistory(); }
+    if (tabName === 'workspace') loadWorkspaceTab();
+    if (tabName === 'admin') loadAdminTab();
 
     if (window.lucide) lucide.createIcons();
 }
@@ -166,6 +306,7 @@ function switchTab(tabName) {
 // 4. STATUS & CONNECTION RENDERING
 // ===================================================================
 async function fetchStatus() {
+    if (!ACTIVE_WS) return;
     try {
         const res = await fetch('/api/status');
         const data = await res.json();
@@ -185,9 +326,28 @@ function renderStatus(status) {
     const dashQrImg = document.getElementById('dashQrImg');
     const dashQrLoading = document.getElementById('dashQrLoading');
     const dashLoadingText = document.getElementById('dashLoadingText');
+    const dashIdleBox = document.getElementById('dashIdleBox');
+    dashIdleBox.classList.add('hidden');
+
+    if (status.session_state === 'IDLE') {
+        topBadge.className = 'hidden lg:flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-slate-500/10 text-slate-600 dark:text-slate-300 border border-slate-500/20';
+        topText.textContent = 'Not linked';
+        kpiState.textContent = 'No phone linked';
+        kpiState.className = 'text-lg font-bold text-slate-600 dark:text-slate-300 mt-2';
+        kpiUser.textContent = ROLE === 'agent' ? 'Waiting for an admin' : 'Click "Link WhatsApp"';
+        document.getElementById('dashIdleText').textContent = ROLE === 'agent'
+            ? 'No phone is linked to this workspace yet.'
+            : (status.message || '');
+        dashConnectedBox.classList.add('hidden');
+        dashQrBox.classList.add('hidden');
+        dashIdleBox.classList.remove('hidden');
+        updateQueueStats(status);
+        if (window.lucide) lucide.createIcons();
+        return;
+    }
 
     if (status.authenticated) {
-        topBadge.className = 'flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20';
+        topBadge.className = 'hidden lg:flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20';
         topText.textContent = 'Active & Connected';
         kpiState.textContent = 'Connected';
         kpiState.className = 'text-lg font-bold text-emerald-600 dark:text-emerald-400 mt-2';
@@ -199,8 +359,20 @@ function renderStatus(status) {
         document.getElementById('connectedDeviceDetail').textContent = `Connected as ${name} (${phone})`;
         dashConnectedBox.classList.remove('hidden');
         dashQrBox.classList.add('hidden');
+    } else if (status.hasQr && !status.qr) {
+        // Agents don't get the QR code itself
+        topBadge.className = 'hidden lg:flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20';
+        topText.textContent = 'Waiting for QR scan';
+        kpiState.textContent = 'Waiting for QR Scan';
+        kpiState.className = 'text-lg font-bold text-amber-600 dark:text-amber-400 mt-2';
+        kpiUser.textContent = 'An admin is linking the phone';
+        dashConnectedBox.classList.add('hidden');
+        dashQrBox.classList.remove('hidden');
+        dashQrImg.classList.add('hidden');
+        dashQrLoading.classList.remove('hidden');
+        if (dashLoadingText) dashLoadingText.textContent = 'An admin is linking the phone...';
     } else if (status.hasQr && status.qr) {
-        topBadge.className = 'flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20';
+        topBadge.className = 'hidden lg:flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20';
         topText.textContent = 'Scan QR Code';
         kpiState.textContent = 'Waiting for QR Scan';
         kpiState.className = 'text-lg font-bold text-amber-600 dark:text-amber-400 mt-2';
@@ -212,7 +384,7 @@ function renderStatus(status) {
         dashQrImg.classList.remove('hidden');
         dashQrLoading.classList.add('hidden');
     } else {
-        topBadge.className = 'flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20';
+        topBadge.className = 'hidden lg:flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20';
         topText.textContent = 'Initializing...';
         kpiState.textContent = 'Initializing...';
         kpiState.className = 'text-lg font-bold text-blue-600 dark:text-blue-400 mt-2';
@@ -235,6 +407,7 @@ function updateQrDisplay(qrDataUrl) {
     const dashQrLoading = document.getElementById('dashQrLoading');
 
     dashConnectedBox.classList.add('hidden');
+    document.getElementById('dashIdleBox').classList.add('hidden');
     dashQrBox.classList.remove('hidden');
     dashQrImg.src = qrDataUrl;
     dashQrImg.classList.remove('hidden');
@@ -357,8 +530,21 @@ async function clearQueue() {
     }
 }
 
+async function startSession() {
+    const btn = document.getElementById('btnStartSession');
+    if (btn) btn.disabled = true;
+    try {
+        const data = await api('POST', '/api/session/start');
+        renderStatus(data);
+    } catch (e) {
+        alert('Could not start WhatsApp: ' + e.message);
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
 async function triggerResetSession() {
-    if (!confirm('Are you sure you want to reset the WhatsApp session? You will need to re-link your phone via QR code.')) return;
+    if (!confirm('Unlink the phone from this workspace? You will need to scan a new QR code to link it again.')) return;
     try {
         const res = await fetch('/api/reset', { method: 'POST' });
         const data = await res.json();
@@ -557,7 +743,7 @@ async function handleCampCsvUpload(input) {
             previewBox.classList.remove('hidden');
             previewBox.innerHTML = `
                 <div class="font-bold">✓ Parsed ${data.count} recipients ready for broadcast.</div>
-                <div class="text-[10px] opacity-80 mt-1">Sample: ${data.preview.map(p => `${p.name} (+${p.phone})`).join(', ')}</div>
+                <div class="text-[10px] opacity-80 mt-1">Sample: ${escapeHtml(data.preview.map(p => `${p.name} (+${p.phone})`).join(', '))}</div>
             `;
         } else {
             alert('Failed to parse CSV: ' + (data.message || 'No contacts found'));
@@ -672,9 +858,9 @@ function renderCampaignRows(campaigns) {
             <td class="p-4">${c.intervalSeconds}s</td>
             <td class="p-4 text-slate-500">${new Date(c.createdAt).toLocaleDateString()}</td>
             <td class="p-4 text-right space-x-2">
-                ${c.status === 'draft' || c.status === 'paused' ? `<button onclick="startCampaign('${c.id}')" class="text-emerald-600 dark:text-emerald-400 font-bold hover:underline">Start</button>` : ''}
-                ${c.status === 'running' ? `<button onclick="pauseCampaign('${c.id}')" class="text-amber-600 dark:text-amber-400 font-bold hover:underline">Pause</button>` : ''}
-                <button onclick="deleteCampaign('${c.id}')" class="text-rose-500 hover:underline">Delete</button>
+                ${c.status === 'draft' || c.status === 'paused' ? `<button data-min-role="admin" onclick="startCampaign(${jsArg(c.id)})" class="text-emerald-600 dark:text-emerald-400 font-bold hover:underline">Start</button>` : ''}
+                ${c.status === 'running' ? `<button data-min-role="admin" onclick="pauseCampaign(${jsArg(c.id)})" class="text-amber-600 dark:text-amber-400 font-bold hover:underline">Pause</button>` : ''}
+                <button data-min-role="admin" onclick="deleteCampaign(${jsArg(c.id)})" class="text-rose-500 hover:underline">Delete</button>
             </td>
         </tr>
     `).join('');
@@ -853,19 +1039,19 @@ function renderRuleCards(rules) {
         <div class="glass-panel p-5 rounded-3xl space-y-3">
             <div class="flex items-center justify-between">
                 <h4 class="text-xs font-bold text-slate-900 dark:text-white">${escapeHtml(r.name)}</h4>
-                <button onclick="toggleRule('${r.id}')" data-tooltip="Click to toggle rule on/off" class="px-2 py-0.5 rounded-full text-[10px] font-bold ${r.enabled ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400' : 'bg-slate-200 dark:bg-slate-800 text-slate-500'}">
+                <button onclick="toggleRule(${jsArg(r.id)})" ${ROLE === 'agent' ? 'disabled' : ''} data-tooltip="${ROLE === 'agent' ? 'Only admins can change rules' : 'Click to toggle rule on/off'}" class="px-2 py-0.5 rounded-full text-[10px] font-bold ${r.enabled ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400' : 'bg-slate-200 dark:bg-slate-800 text-slate-500'}">
                     ${r.enabled ? 'Active' : 'Disabled'}
                 </button>
             </div>
             <div class="text-[11px] text-slate-500 dark:text-slate-400">
-                Triggers on: <span class="font-bold text-amber-600 dark:text-amber-400">${escapeHtml(r.keywords.join(', '))}</span> (${r.triggerType})
+                Triggers on: <span class="font-bold text-amber-600 dark:text-amber-400">${escapeHtml((r.keywords || []).join(', '))}</span> (${escapeHtml(r.triggerType)})
             </div>
             <div class="p-3 bg-slate-100 dark:bg-slate-950/60 rounded-xl text-xs text-slate-700 dark:text-slate-300 whitespace-pre-wrap font-mono">
                 ${escapeHtml(r.responseText)}
             </div>
             <div class="flex items-center justify-between pt-1 text-[11px]">
                 <span class="text-slate-400">Cooldown: ${r.cooldownSeconds || 60}s</span>
-                <button onclick="deleteRule('${r.id}')" class="text-rose-500 hover:underline">Delete Rule</button>
+                <button data-min-role="admin" onclick="deleteRule(${jsArg(r.id)})" class="text-rose-500 hover:underline">Delete Rule</button>
             </div>
         </div>
     `).join('');
@@ -1024,9 +1210,9 @@ function renderFilteredChats() {
     }
 
     container.innerHTML = filtered.map(chat => `
-        <div onclick="selectChat('${chat.id}', '${escapeHtml(chat.name)}')" class="p-3 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer transition flex items-center gap-3 ${activeChatId === chat.id ? 'bg-slate-200/80 dark:bg-white/10' : ''}">
+        <div onclick="selectChat(${jsArg(chat.id)}, ${jsArg(chat.name)})" class="p-3 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer transition flex items-center gap-3 ${activeChatId === chat.id ? 'bg-slate-200/80 dark:bg-white/10' : ''}">
             <div class="w-10 h-10 rounded-full ${chat.isGroup ? 'bg-purple-500/20 text-purple-600 dark:text-purple-400' : 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400'} flex items-center justify-center font-bold text-sm shrink-0">
-                ${chat.isGroup ? '👥' : (chat.name ? chat.name.charAt(0).toUpperCase() : '?')}
+                ${chat.isGroup ? '👥' : escapeHtml(chat.name ? String(chat.name).charAt(0).toUpperCase() : '?')}
             </div>
             <div class="flex-1 min-w-0">
                 <div class="flex items-center justify-between">
@@ -1213,7 +1399,7 @@ async function handleGlobalMsgSearch(e) {
                                 </div>
                                 <p class="text-xs text-slate-600 dark:text-slate-300 break-words line-clamp-2">${snippet}</p>
                             </div>
-                            <button onclick="jumpToChatFromSearch('${chatId}')" class="px-3 py-1.5 bg-purple-600/10 hover:bg-purple-600 text-purple-600 hover:text-white dark:text-purple-300 rounded-xl text-xs font-bold transition shrink-0">
+                            <button onclick="jumpToChatFromSearch(${jsArg(chatId)})" class="px-3 py-1.5 bg-purple-600/10 hover:bg-purple-600 text-purple-600 hover:text-white dark:text-purple-300 rounded-xl text-xs font-bold transition shrink-0">
                                 Open Chat
                             </button>
                         </div>
@@ -1335,11 +1521,12 @@ async function fetchWebhooks() {
             <div class="p-3 bg-slate-100 dark:bg-slate-950/60 rounded-2xl border border-slate-200 dark:border-white/5 flex items-center justify-between text-xs">
                 <div class="min-w-0 pr-2">
                     <p class="font-mono text-slate-800 dark:text-slate-200 truncate">${escapeHtml(w.url)}</p>
-                    <p class="text-[10px] text-slate-400 mt-0.5">Events: ${w.events.join(', ')}</p>
+                    <p class="text-[10px] text-slate-400 mt-0.5">Events: ${escapeHtml((w.events || []).join(', '))}${w.enabled === false ? ' · <span class="text-amber-500 font-bold">paused</span>' : ''}</p>
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
-                    <button onclick="testWebhook('${w.url}')" data-tooltip="Send test ping payload" class="px-2.5 py-1 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[10px] font-bold">Ping</button>
-                    <button onclick="deleteWebhook('${w.id}')" data-tooltip="Remove webhook" class="text-rose-500 hover:underline text-[11px]">&times;</button>
+                    <button onclick="testWebhook(${jsArg(w.url)})" data-tooltip="Send signed test ping" class="px-2.5 py-1 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[10px] font-bold">Ping</button>
+                    <button onclick="toggleWebhook(${jsArg(w.id)})" data-tooltip="${w.enabled === false ? 'Resume deliveries' : 'Pause deliveries'}" class="px-2.5 py-1 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[10px] font-bold">${w.enabled === false ? 'Resume' : 'Pause'}</button>
+                    <button onclick="deleteWebhook(${jsArg(w.id)})" data-tooltip="Remove webhook" aria-label="Remove webhook" class="text-rose-500 hover:underline text-[11px]">&times;</button>
                 </div>
             </div>
         `).join('');
@@ -1393,7 +1580,7 @@ async function fetchWebhookHistory() {
             <div class="py-2 flex items-center justify-between text-[11px]">
                 <div class="min-w-0 pr-2">
                     <span class="font-bold ${h.success ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}">[${h.statusCode || 'ERR'}]</span>
-                    <span class="text-slate-700 dark:text-slate-300">${h.event} &rarr; ${escapeHtml(h.url)}</span>
+                    <span class="text-slate-700 dark:text-slate-300">${escapeHtml(h.event)} &rarr; ${escapeHtml(h.url)}</span>${h.error ? `<div class="text-[10px] text-rose-400 truncate">${escapeHtml(h.error)}</div>` : ''}
                 </div>
                 <div class="text-slate-400 shrink-0">${h.durationMs}ms</div>
             </div>
@@ -1463,6 +1650,481 @@ function formatTime(timestamp) {
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+async function toggleWebhook(id) {
+    await fetch(`/api/webhooks/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
+    fetchWebhooks();
+}
+
+// ===================================================================
+// 13. MODALS, USER MENU & PROFILE
+// ===================================================================
+function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
+function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
+
+function toggleUserMenu(e) {
+    e.stopPropagation();
+    const menu = document.getElementById('userMenu');
+    const open = menu.classList.toggle('hidden') === false;
+    document.getElementById('userMenuBtn').setAttribute('aria-expanded', String(open));
+}
+document.addEventListener('click', (e) => {
+    const menu = document.getElementById('userMenu');
+    if (menu && !menu.classList.contains('hidden') && !menu.contains(e.target)) {
+        menu.classList.add('hidden');
+        document.getElementById('userMenuBtn').setAttribute('aria-expanded', 'false');
+    }
+});
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    ['secretModal', 'profileModal', 'inviteModal', 'createWorkspaceModal'].forEach(closeModal);
+    document.getElementById('userMenu').classList.add('hidden');
+});
+
+/** Shows a value that the server will never show again (API key, invite link, temporary password). */
+function showSecret(title, text, value) {
+    document.getElementById('secretModalTitle').textContent = title;
+    document.getElementById('secretModalText').textContent = text;
+    const input = document.getElementById('secretModalValue');
+    input.value = value;
+    document.getElementById('secretCopyBtn').textContent = 'Copy';
+    openModal('secretModal');
+    input.focus();
+    input.select();
+}
+
+async function copySecret() {
+    const input = document.getElementById('secretModalValue');
+    try {
+        await navigator.clipboard.writeText(input.value);
+    } catch (_) {
+        input.select();
+        document.execCommand('copy');
+    }
+    document.getElementById('secretCopyBtn').textContent = 'Copied ✓';
+}
+
+function openProfileModal() {
+    document.getElementById('userMenu').classList.add('hidden');
+    document.getElementById('profileName').value = ME ? ME.user.name : '';
+    document.getElementById('pwCurrent').value = '';
+    document.getElementById('pwNew').value = '';
+    document.getElementById('pwResult').textContent = '';
+    openModal('profileModal');
+}
+
+async function saveProfileName(e) {
+    e.preventDefault();
+    try {
+        ME = await api('PATCH', '/api/me', { name: document.getElementById('profileName').value });
+        applyRole();
+        closeModal('profileModal');
+    } catch (err) {
+        alert(err.message);
+    }
+}
+
+async function changePassword(e) {
+    e.preventDefault();
+    const out = document.getElementById('pwResult');
+    try {
+        const data = await api('POST', '/api/me/password', {
+            currentPassword: document.getElementById('pwCurrent').value,
+            newPassword: document.getElementById('pwNew').value
+        });
+        out.className = 'text-[11px] text-emerald-600 dark:text-emerald-400';
+        out.textContent = data.message;
+        document.getElementById('pwCurrent').value = '';
+        document.getElementById('pwNew').value = '';
+    } catch (err) {
+        out.className = 'text-[11px] text-rose-500';
+        out.textContent = err.message;
+    }
+}
+
+function openCreateWorkspaceModal() {
+    document.getElementById('userMenu').classList.add('hidden');
+    if (ME && !ME.can_create_workspace) {
+        alert(ME.max_workspaces === 0
+            ? 'Creating workspaces is turned off on this server.'
+            : `You already own the maximum of ${ME.max_workspaces} workspace(s) on this server.`);
+        return;
+    }
+    document.getElementById('newWorkspaceName').value = '';
+    document.getElementById('createWorkspaceError').textContent = '';
+    openModal('createWorkspaceModal');
+    document.getElementById('newWorkspaceName').focus();
+}
+
+async function handleCreateWorkspace(e) {
+    e.preventDefault();
+    try {
+        const data = await api('POST', '/api/workspaces', { name: document.getElementById('newWorkspaceName').value });
+        storageSet(WS_STORAGE_KEY, data.workspace.id);
+        window.location.reload();
+    } catch (err) {
+        document.getElementById('createWorkspaceError').textContent = err.message;
+    }
+}
+
+// ===================================================================
+// 14. TEAM & WORKSPACE SETTINGS
+// ===================================================================
+const ROLE_RANK = { agent: 1, admin: 2, owner: 3 };
+let workspaceInfo = null;
+
+async function loadWorkspaceTab() {
+    try {
+        const [info, members] = await Promise.all([api('GET', '/api/workspace'), api('GET', '/api/workspace/members')]);
+        workspaceInfo = info.workspace;
+        renderWorkspaceSettings(workspaceInfo);
+        renderMembers(members.members);
+        if (ROLE_RANK[ROLE] >= ROLE_RANK.admin) loadInvites();
+    } catch (e) {
+        document.getElementById('membersTableBody').innerHTML = `<tr><td colspan="3" class="py-4 text-rose-500">${escapeHtml(e.message)}</td></tr>`;
+    }
+    if (window.lucide) lucide.createIcons();
+}
+
+function renderWorkspaceSettings(ws) {
+    const canEdit = ROLE_RANK[ROLE] >= ROLE_RANK.admin;
+    document.getElementById('wsSettingName').value = ws.name;
+    document.getElementById('wsSettingLimit').value = ws.settings.dailyLimit;
+    document.getElementById('wsSettingResponder').checked = ws.settings.autoResponderEnabled;
+    document.querySelectorAll('.ws-setting').forEach(el => { el.disabled = !canEdit; });
+    document.getElementById('btnLeaveWorkspace').classList.toggle('hidden', ROLE === 'owner');
+
+    const keyBox = document.getElementById('apiKeyStatus');
+    const rotateBtn = document.getElementById('btnRotateKey');
+    const revokeBtn = document.getElementById('btnRevokeKey');
+    if (ws.api_key) {
+        keyBox.textContent = `${ws.api_key.prefix}••••••••••••${ws.api_key.last4}  (created ${new Date(ws.api_key.created_at).toLocaleDateString()})`;
+        rotateBtn.textContent = 'Replace key';
+        revokeBtn.classList.remove('hidden');
+    } else {
+        keyBox.textContent = 'No API key yet';
+        rotateBtn.textContent = 'Create API key';
+        revokeBtn.classList.add('hidden');
+    }
+    if (ws.env_api_key_active) {
+        keyBox.textContent += '\nAPI_KEY from .env also works for this workspace.';
+        keyBox.classList.add('whitespace-pre-line');
+    }
+
+    const secretField = document.getElementById('webhookSecretField');
+    secretField.value = ws.settings.webhookSecret || '';
+    secretField.type = 'password';
+    document.getElementById('webhookSecretNote').textContent = ws.settings.webhookSecretFromEnv
+        ? (ws.settings.webhookSecret ? 'Using WEBHOOK_SECRET from .env. Click "New" to use a workspace secret instead.' : 'No secret set: webhooks are not signed. Click "New" to create one.')
+        : '';
+}
+
+function renderMembers(members) {
+    const myId = ME.user.id;
+    const body = document.getElementById('membersTableBody');
+    body.innerHTML = members.map(m => {
+        const isMe = m.user_id === myId;
+        const canManage = !isMe && m.role !== 'owner' && (ROLE === 'owner' || (ROLE === 'admin' && m.role === 'agent'));
+        const roleOptions = ['agent', 'admin'].concat(ROLE === 'owner' ? ['owner'] : [])
+            .map(r => `<option value="${r}" ${r === m.role ? 'selected' : ''}>${r === 'owner' ? 'owner (transfer)' : r}</option>`).join('');
+        return `
+            <tr>
+                <td class="py-2.5 pr-3">
+                    <div class="font-bold text-slate-900 dark:text-white">${escapeHtml(m.name)}${isMe ? ' <span class="text-[10px] text-slate-400">(you)</span>' : ''}${m.disabled ? ' <span class="text-[10px] text-rose-500">(disabled)</span>' : ''}</div>
+                    <div class="text-[11px] text-slate-500">${escapeHtml(m.email || '')}</div>
+                </td>
+                <td class="py-2.5 pr-3">
+                    ${canManage
+                        ? `<select onchange="changeMemberRole(${jsArg(m.user_id)}, this.value)" class="px-2 py-1 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-lg">${roleOptions}</select>`
+                        : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${m.role === 'owner' ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400' : m.role === 'admin' ? 'bg-sky-500/20 text-sky-600 dark:text-sky-400' : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'}">${escapeHtml(m.role)}</span>`}
+                </td>
+                <td class="py-2.5 text-right">
+                    ${canManage ? `<button onclick="removeMember(${jsArg(m.user_id)}, ${jsArg(m.name)})" class="text-rose-500 hover:underline">Remove</button>` : ''}
+                </td>
+            </tr>`;
+    }).join('');
+}
+
+async function changeMemberRole(userId, role) {
+    if (role === 'owner' && !confirm('Transfer ownership? You will become an admin of this workspace.')) {
+        return loadWorkspaceTab();
+    }
+    try {
+        await api('PATCH', `/api/workspace/members/${encodeURIComponent(userId)}`, { role });
+        if (role === 'owner') return window.location.reload();
+    } catch (e) {
+        alert(e.message);
+    }
+    loadWorkspaceTab();
+}
+
+async function removeMember(userId, name) {
+    if (!confirm(`Remove ${name} from this workspace?`)) return;
+    try {
+        await api('DELETE', `/api/workspace/members/${encodeURIComponent(userId)}`);
+    } catch (e) {
+        alert(e.message);
+    }
+    loadWorkspaceTab();
+}
+
+async function loadInvites() {
+    const box = document.getElementById('invitesList');
+    try {
+        const { invites } = await api('GET', '/api/workspace/invites');
+        box.innerHTML = invites.length ? invites.map(i => `
+            <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-950/60 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                    <span class="font-semibold text-slate-800 dark:text-slate-200">${escapeHtml(i.email || 'Anyone with the link')}</span>
+                    <span class="text-[10px] text-slate-500"> · ${escapeHtml(i.role)} · expires ${new Date(i.expiresAt).toLocaleDateString()}</span>
+                </div>
+                <button onclick="revokeInvite(${jsArg(i.id)})" class="text-rose-500 hover:underline shrink-0">Revoke</button>
+            </div>`).join('') : '<p class="text-slate-400">No pending invites.</p>';
+    } catch (e) {
+        box.innerHTML = `<p class="text-rose-500">${escapeHtml(e.message)}</p>`;
+    }
+}
+
+function openInviteModal() {
+    document.getElementById('inviteEmail').value = '';
+    document.getElementById('inviteRole').value = 'agent';
+    openModal('inviteModal');
+}
+
+async function handleCreateInvite(e) {
+    e.preventDefault();
+    try {
+        const data = await api('POST', '/api/workspace/invites', {
+            email: document.getElementById('inviteEmail').value.trim() || null,
+            role: document.getElementById('inviteRole').value
+        });
+        closeModal('inviteModal');
+        showSecret('Invite link created', data.message, data.link);
+        loadInvites();
+    } catch (err) {
+        alert(err.message);
+    }
+}
+
+async function revokeInvite(id) {
+    try { await api('DELETE', `/api/workspace/invites/${encodeURIComponent(id)}`); } catch (e) { alert(e.message); }
+    loadInvites();
+}
+
+async function saveWorkspaceSettings(e) {
+    e.preventDefault();
+    const saved = document.getElementById('wsSettingsSaved');
+    try {
+        await api('PATCH', '/api/workspace', {
+            name: document.getElementById('wsSettingName').value,
+            dailyLimit: document.getElementById('wsSettingLimit').value,
+            autoResponderEnabled: document.getElementById('wsSettingResponder').checked
+        });
+        saved.textContent = 'Saved ✓';
+        setTimeout(() => { saved.textContent = ''; }, 2500);
+        await loadMe();
+        renderWorkspaceSwitcher();
+        applyRole();
+    } catch (err) {
+        alert(err.message);
+    }
+}
+
+async function rotateApiKey() {
+    const hasKey = workspaceInfo && workspaceInfo.api_key;
+    if (hasKey && !confirm('Replace the API key? Apps using the current key will stop working until you update them.')) return;
+    try {
+        const data = await api('POST', '/api/workspace/api-key');
+        showSecret('Your new API key', data.message + ' Send it as the X-Api-Key header.', data.api_key);
+        loadWorkspaceTab();
+    } catch (e) {
+        alert(e.message);
+    }
+}
+
+async function revokeApiKey() {
+    if (!confirm('Revoke the API key? Apps using it will stop working immediately.')) return;
+    try { await api('DELETE', '/api/workspace/api-key'); } catch (e) { alert(e.message); }
+    loadWorkspaceTab();
+}
+
+function toggleSecretVisibility() {
+    const f = document.getElementById('webhookSecretField');
+    f.type = f.type === 'password' ? 'text' : 'password';
+}
+
+async function regenerateWebhookSecret() {
+    if (!confirm('Create a new webhook secret? Your receiving servers must be updated to verify with the new secret.')) return;
+    try {
+        await api('PATCH', '/api/workspace', { regenerateWebhookSecret: true });
+        await loadWorkspaceTab();
+        document.getElementById('webhookSecretField').type = 'text';
+    } catch (e) {
+        alert(e.message);
+    }
+}
+
+async function leaveWorkspace() {
+    if (!confirm('Leave this workspace? You will need a new invite to come back.')) return;
+    try {
+        await api('POST', '/api/workspace/leave');
+        storageSet(WS_STORAGE_KEY, null);
+        window.location.reload();
+    } catch (e) {
+        alert(e.message);
+    }
+}
+
+async function deleteWorkspace() {
+    const name = workspaceInfo ? workspaceInfo.name : '';
+    const typed = prompt(`This unlinks the phone and permanently deletes everything in "${name}".\n\nType the workspace name to confirm:`);
+    if (typed === null) return;
+    try {
+        await api('DELETE', '/api/workspace', { confirmName: typed.trim() });
+        storageSet(WS_STORAGE_KEY, null);
+        window.location.reload();
+    } catch (e) {
+        alert(e.message);
+    }
+}
+
+// ===================================================================
+// 15. SERVER ADMIN
+// ===================================================================
+async function loadAdminTab() {
+    try {
+        const data = await api('GET', '/api/admin/overview');
+        const s = data.settings;
+        document.getElementById('instAllowSignup').checked = s.allowSignup;
+        document.getElementById('instAllowPrivate').checked = s.allowPrivateUrls;
+        document.getElementById('instMaxWs').value = s.maxWorkspacesPerUser;
+        document.getElementById('instSettingsWarning').classList.toggle('hidden', !(s.allowSignup && s.allowPrivateUrls));
+        document.getElementById('adminUserCount').textContent = data.users.length;
+        document.getElementById('adminWsCount').textContent = data.workspaces.length;
+        document.getElementById('adminBrowserCount').textContent = data.running_browsers;
+        renderAdminUsers(data.users);
+        renderAdminWorkspaces(data.workspaces);
+    } catch (e) {
+        document.getElementById('adminUsersBody').innerHTML = `<tr><td colspan="5" class="p-4 text-rose-500">${escapeHtml(e.message)}</td></tr>`;
+    }
+}
+
+function renderAdminUsers(users) {
+    const myId = ME.user.id;
+    document.getElementById('adminUsersBody').innerHTML = users.map(u => {
+        const isMe = u.id === myId;
+        return `
+            <tr>
+                <td class="p-3">
+                    <div class="font-bold text-slate-900 dark:text-white">${escapeHtml(u.name)} ${u.isAdmin ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400">admin</span>' : ''}</div>
+                    <div class="text-[11px] text-slate-500">${escapeHtml(u.email)}</div>
+                </td>
+                <td class="p-3">${u.workspace_count}</td>
+                <td class="p-3 text-slate-500">${u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString() : 'never'}</td>
+                <td class="p-3">${u.disabled ? '<span class="text-rose-500 font-bold">disabled</span>' : '<span class="text-emerald-600 dark:text-emerald-400">active</span>'}</td>
+                <td class="p-3 text-right space-x-2 whitespace-nowrap">
+                    ${isMe ? '<span class="text-slate-400">you</span>' : `
+                        <button onclick="adminToggleAdmin(${jsArg(u.id)}, ${u.isAdmin ? 'false' : 'true'})" class="text-sky-600 dark:text-sky-400 hover:underline">${u.isAdmin ? 'Remove admin' : 'Make admin'}</button>
+                        <button onclick="adminResetPassword(${jsArg(u.id)}, ${jsArg(u.email)})" class="text-amber-600 dark:text-amber-400 hover:underline">Reset password</button>
+                        <button onclick="adminToggleDisabled(${jsArg(u.id)}, ${u.disabled ? 'false' : 'true'})" class="text-slate-600 dark:text-slate-300 hover:underline">${u.disabled ? 'Enable' : 'Disable'}</button>
+                        <button onclick="adminDeleteUser(${jsArg(u.id)}, ${jsArg(u.email)})" class="text-rose-500 hover:underline">Delete</button>`}
+                </td>
+            </tr>`;
+    }).join('');
+}
+
+function renderAdminWorkspaces(list) {
+    document.getElementById('adminWsBody').innerHTML = list.map(w => `
+        <tr>
+            <td class="p-3">
+                <div class="font-bold text-slate-900 dark:text-white">${escapeHtml(w.name)} ${w.legacy ? '<span class="text-[10px] text-slate-400">(upgraded)</span>' : ''}</div>
+                <div class="text-[10px] font-mono text-slate-400">${escapeHtml(w.id)}</div>
+            </td>
+            <td class="p-3">${escapeHtml(w.owner_email || '—')}</td>
+            <td class="p-3">${w.member_count}</td>
+            <td class="p-3">${escapeHtml(w.session_state)}${w.phone ? ` · +${escapeHtml(w.phone)}` : ''}</td>
+            <td class="p-3 text-right space-x-2 whitespace-nowrap">
+                ${w.session_state !== 'IDLE' ? `<button onclick="adminStopWorkspace(${jsArg(w.id)})" class="text-amber-600 dark:text-amber-400 hover:underline">Stop browser</button>` : ''}
+                <button onclick="adminDeleteWorkspace(${jsArg(w.id)}, ${jsArg(w.name)})" class="text-rose-500 hover:underline">Delete</button>
+            </td>
+        </tr>`).join('') || '<tr><td colspan="5" class="p-4 text-center text-slate-400">No workspaces yet.</td></tr>';
+}
+
+async function saveInstanceSettings(e) {
+    e.preventDefault();
+    try {
+        await api('PATCH', '/api/admin/settings', {
+            allowSignup: document.getElementById('instAllowSignup').checked,
+            allowPrivateUrls: document.getElementById('instAllowPrivate').checked,
+            maxWorkspacesPerUser: document.getElementById('instMaxWs').value
+        });
+        loadAdminTab();
+    } catch (err) {
+        alert(err.message);
+    }
+}
+
+async function createSignupInvite() {
+    const email = prompt('Email of the person to invite (optional, leave blank for anyone with the link):', '');
+    if (email === null) return;
+    try {
+        const data = await api('POST', '/api/admin/invites', { email: email.trim() || null });
+        showSecret('Sign-up invite link', 'Send this link to the new user. They can create an account and their own workspace. It works once and expires in 7 days.', data.link);
+    } catch (e) {
+        alert(e.message);
+    }
+}
+
+async function adminToggleAdmin(id, makeAdmin) {
+    try { await api('PATCH', `/api/admin/users/${encodeURIComponent(id)}`, { isAdmin: makeAdmin }); } catch (e) { alert(e.message); }
+    loadAdminTab();
+}
+
+async function adminToggleDisabled(id, disable) {
+    if (disable && !confirm('Disable this user? They are signed out immediately.')) return;
+    try { await api('PATCH', `/api/admin/users/${encodeURIComponent(id)}`, { disabled: disable }); } catch (e) { alert(e.message); }
+    loadAdminTab();
+}
+
+async function adminResetPassword(id, email) {
+    if (!confirm(`Reset the password of ${email}? They are signed out everywhere.`)) return;
+    try {
+        const data = await api('POST', `/api/admin/users/${encodeURIComponent(id)}/reset-password`);
+        showSecret('Temporary password', data.message, data.temporary_password);
+    } catch (e) {
+        alert(e.message);
+    }
+}
+
+async function adminDeleteUser(id, email) {
+    if (!confirm(`Delete ${email}? Workspaces they own pass to their most senior teammate; workspaces with no other members are deleted.`)) return;
+    try {
+        const data = await api('DELETE', `/api/admin/users/${encodeURIComponent(id)}`);
+        if (data.deleted_workspaces && data.deleted_workspaces.length) {
+            alert(`Also deleted ${data.deleted_workspaces.length} workspace(s) that had no other members.`);
+        }
+    } catch (e) {
+        alert(e.message);
+    }
+    loadAdminTab();
+}
+
+async function adminStopWorkspace(id) {
+    try { await api('POST', `/api/admin/workspaces/${encodeURIComponent(id)}/stop`); } catch (e) { alert(e.message); }
+    loadAdminTab();
+}
+
+async function adminDeleteWorkspace(id, name) {
+    const typed = prompt(`Permanently delete workspace "${name}" and unlink its phone?\n\nType the workspace name to confirm:`);
+    if (typed === null) return;
+    if (typed.trim() !== name) return alert('Name did not match. Nothing was deleted.');
+    try {
+        await api('DELETE', `/api/admin/workspaces/${encodeURIComponent(id)}`);
+        if (id === ACTIVE_WS) { storageSet(WS_STORAGE_KEY, null); return window.location.reload(); }
+    } catch (e) {
+        alert(e.message);
+    }
+    loadAdminTab();
+}
+
 // Initial bootstrap
-fetchStatus();
-setInterval(fetchStatus, 3000);
+boot();

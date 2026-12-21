@@ -2,14 +2,18 @@
   "openapi": "3.0.3",
   "info": {
     "title": "BotsApp Gateway API",
-    "version": "2.0.0",
-    "description": "Enterprise Standalone WhatsApp Gateway, API Service & Management Platform"
+    "version": "3.0.0",
+    "description": "Self-hosted, multi-user WhatsApp gateway. Every request runs inside one workspace (one WhatsApp number), chosen by the workspace API key you send. Create keys in the dashboard under Team & Settings."
   },
   "servers": [
     {
       "url": "http://localhost:3001",
       "description": "Local Instance"
     }
+  ],
+  "security": [
+    { "ApiKeyHeader": [] },
+    { "BearerAuth": [] }
   ],
   "paths": {
     "/api/status": {
@@ -149,10 +153,35 @@
     "/api/reset": {
       "post": {
         "summary": "Reset Session & Purge Tokens",
+        "description": "Unlinks the phone from this workspace and starts a fresh QR code.",
         "responses": {
           "200": { "description": "Reset initiated" }
         }
       }
+    },
+    "/api/session/start": {
+      "post": {
+        "summary": "Start the WhatsApp engine",
+        "description": "Starts this workspace's browser. Shows a QR code if no phone is linked yet. An unscanned QR code returns the workspace to IDLE after QR_MAX_RETRIES refreshes.",
+        "responses": {
+          "200": { "description": "Status after starting (see session_state)" }
+        }
+      }
+    },
+    "/api/session/stop": {
+      "post": {
+        "summary": "Stop the WhatsApp engine",
+        "description": "Closes this workspace's browser but keeps the phone linked. Start it again with /api/session/start.",
+        "responses": {
+          "200": { "description": "Status after stopping" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiKeyHeader": { "type": "apiKey", "in": "header", "name": "X-Api-Key", "description": "Workspace API key (starts with ba_). The API_KEY from .env also works for the Default workspace of an upgraded install." },
+      "BearerAuth": { "type": "http", "scheme": "bearer", "description": "The same workspace API key, sent as Authorization: Bearer <key>." }
     }
   }
 }

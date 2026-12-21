@@ -4,11 +4,8 @@
 !.env.example
 .wwebjs_auth/
 .wwebjs_cache/
-data/.api_key
-data/.daily_count.json
-data/.session_start
-data/webhooks.json
-data/campaigns.json
+data/*
+!data/.gitkeep
 uploads/*
 !uploads/.gitkeep
 logs/*

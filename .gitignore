@@ -36,11 +36,10 @@ Thumbs.db
 .playwright-mcp/
 
 
-# Generated API key
-data/.api_key
+# Runtime state: accounts, workspaces, secrets (generated on first start)
+data/*
+!data/.gitkeep
 
-# Runtime state (generated on first start)
-data/webhooks.json
-data/campaigns.json
-data/.daily_count.json
-data/.session_start
+# Caddy certificates when using the HTTPS profile
+caddy_data/
+caddy_config/

@@ -3,10 +3,10 @@ services:
     build: .
     container_name: botsapp_gateway
     restart: unless-stopped
-    # Chromium needs more shared memory than Docker's 64 MB default
+    # Chromium needs more shared memory than Docker's 64 MB default (one browser per linked workspace)
     shm_size: "1gb"
     ports:
-      # Bound to localhost. Put a reverse proxy (Caddy / Nginx) with HTTPS in front to expose it.
+      # Bound to localhost. Expose it with the HTTPS profile below, your own reverse proxy, or a tunnel.
       - "127.0.0.1:3001:3001"
     env_file:
       - path: .env
@@ -14,14 +14,38 @@ services:
     environment:
       - HOST=0.0.0.0
       - PORT=3001
+      # Trust the proxy hop (Caddy below, or your own) so HTTPS and client IPs are detected
+      - TRUST_PROXY=${TRUST_PROXY:-1}
     volumes:
       - botsapp_auth:/app/.wwebjs_auth
       - botsapp_data:/app/data
       - botsapp_logs:/app/logs
       - botsapp_uploads:/app/uploads
 
+  # Optional: free automatic HTTPS (Let's Encrypt) on your own domain.
+  #   1. Point a DNS A record (e.g. wa.example.com) at this server and open ports 80 + 443.
+  #   2. Put DOMAIN=wa.example.com in .env
+  #   3. docker compose --profile https up -d --build
+  caddy:
+    image: caddy:2.11
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - botsapp
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DOMAIN=${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
 volumes:
   botsapp_auth:
   botsapp_data:
   botsapp_logs:
   botsapp_uploads:
+  caddy_data:
+  caddy_config:

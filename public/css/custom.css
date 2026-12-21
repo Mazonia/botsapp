@@ -72,6 +72,15 @@ code, pre, .font-mono {
     background: rgba(16, 185, 129, 0.5);
 }
 
+/* Role-based visibility (the server enforces every rule; this only hides controls you can't use) */
+body:not([data-role]) [data-min-role],
+body[data-role="agent"] [data-min-role="admin"],
+body:not([data-role="owner"]) [data-min-role="owner"],
+body:not([data-instance-admin="true"]) [data-instance-admin-only],
+body:not([data-role="agent"]) .agent-only {
+    display: none !important;
+}
+
 /* Animated Transitions */
 .tab-content {
     animation: fadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);

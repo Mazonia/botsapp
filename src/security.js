@@ -1,63 +1,27 @@
 /**
- * BotsApp security layer.
+ * BotsApp security layer (multi-user).
  *
- * - An API key is ALWAYS required. If API_KEY is not set in .env, a strong key
- *   is generated once, stored in data/.api_key (git-ignored) and printed at
- *   start-up. (Previously an empty key meant the whole API — send messages,
- *   read chats, log out — was open to anyone who could reach the port.)
- * - Dashboard: sign in with the API key -> HMAC-signed, HttpOnly,
- *   SameSite=Strict session cookie. Cookie-authenticated state-changing
- *   requests must carry `X-Requested-With: XMLHttpRequest` (CSRF guard).
- * - Socket.io: the handshake must carry a valid session cookie or API key and
- *   a same-origin Origin header. (Previously any website could connect with
- *   CORS "*" and receive the WhatsApp login QR code and every message.)
+ * - Dashboard users sign in with email + password and get an HMAC-signed,
+ *   HttpOnly, SameSite=Strict session cookie. The token carries the user's
+ *   sessionVersion, so changing a password or disabling a user signs out
+ *   every existing session.
+ * - Cookie-authenticated state-changing requests must carry
+ *   `X-Requested-With: XMLHttpRequest` and a same-origin Origin (CSRF guard).
+ * - The dashboard picks a workspace with the `X-Workspace-Id` header; the
+ *   user must be a member. Role checks (agent < admin < owner) run per route.
+ * - Integrations use a workspace API key (`X-Api-Key` or `Authorization: Bearer`),
+ *   which acts with the admin role inside that one workspace only.
+ * - Socket.io connections must be same-origin and authenticated, and only join
+ *   the room of the workspace they are allowed to see.
  */
-
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const config = require('./config');
+const { ROLE_RANK } = require('./accounts/store');
 
 const SESSION_COOKIE = 'botsapp_session';
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const LOGIN_WINDOW_MS = 5 * 60 * 1000;
-const LOGIN_MAX_ATTEMPTS = 5;
-
-let cachedKey = null;
-let sessionSecret = null;
-const loginAttempts = new Map();
-
-function resolveApiKey() {
-    if (cachedKey) return cachedKey;
-    const fromEnv = (config.API_KEY || '').trim();
-    if (fromEnv) {
-        cachedKey = fromEnv;
-        return cachedKey;
-    }
-    const keyFile = path.join(config.DATA_DIR, '.api_key');
-    try {
-        const existing = fs.readFileSync(keyFile, 'utf8').trim();
-        if (existing.length >= 24) {
-            cachedKey = existing;
-            return cachedKey;
-        }
-    } catch (_) { /* first run */ }
-    cachedKey = crypto.randomBytes(24).toString('base64url');
-    fs.writeFileSync(keyFile, cachedKey + '\n', { encoding: 'utf8', mode: 0o600 });
-    console.log('\n=============================================================');
-    console.log('  🔐 API_KEY was not set — generated one and saved it to data/.api_key');
-    console.log(`     API key: ${cachedKey}`);
-    console.log('     Use it to sign in to the dashboard and as the X-Api-Key header.');
-    console.log('=============================================================\n');
-    return cachedKey;
-}
-
-function getSessionSecret() {
-    if (!sessionSecret) {
-        sessionSecret = crypto.createHash('sha256').update('botsapp-session:' + resolveApiKey()).digest();
-    }
-    return sessionSecret;
-}
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function safeEqual(a, b) {
     const ab = Buffer.from(String(a || ''), 'utf8');
@@ -67,25 +31,6 @@ function safeEqual(a, b) {
         return false;
     }
     return crypto.timingSafeEqual(ab, bb);
-}
-
-function sign(payload) {
-    return crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('base64url');
-}
-
-function issueSession(now = Date.now()) {
-    const payload = `${now + SESSION_TTL_MS}.${crypto.randomBytes(8).toString('hex')}`;
-    return `${payload}.${sign(payload)}`;
-}
-
-function verifySession(token, now = Date.now()) {
-    if (!token || typeof token !== 'string') return false;
-    const parts = token.split('.');
-    if (parts.length !== 3) return false;
-    const payload = `${parts[0]}.${parts[1]}`;
-    if (!safeEqual(parts[2], sign(payload))) return false;
-    const expires = parseInt(parts[0], 10);
-    return Number.isFinite(expires) && expires > now;
 }
 
 function parseCookies(header) {
@@ -108,15 +53,6 @@ function extractApiKey(headers) {
     return null;
 }
 
-function hasValidApiKey(headers) {
-    const provided = extractApiKey(headers);
-    return !!provided && safeEqual(provided, resolveApiKey());
-}
-
-function hasValidSession(headers) {
-    return verifySession(parseCookies((headers || {}).cookie)[SESSION_COOKIE]);
-}
-
 function sameOrigin(origin, host) {
     if (!origin) return true; // non-browser clients
     try {
@@ -126,123 +62,275 @@ function sameOrigin(origin, host) {
     }
 }
 
-const PUBLIC_API_PATHS = new Set(['/health', '/auth/login', '/auth/logout', '/auth/status']);
+function securityHeaders(req, res, next) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=15552000');
+    next();
+}
 
-/** Express middleware for everything under /api */
-function apiAuth(req, res, next) {
-    if (PUBLIC_API_PATHS.has(req.path)) return next();
-
-    if (hasValidApiKey(req.headers)) return next();
-
-    if (hasValidSession(req.headers)) {
-        const mutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
-        if (mutating) {
-            if (req.headers['x-requested-with'] !== 'XMLHttpRequest' ||
-                !sameOrigin(req.headers.origin || req.headers.referer, req.headers.host)) {
-                return res.status(403).json({ success: false, error: 'Forbidden', message: 'Cross-site request blocked' });
-            }
+/** Simple in-memory sliding-window limiter. */
+function createLimiter(max, windowMs) {
+    const hits = new Map();
+    return {
+        limited(key, now = Date.now()) {
+            const list = (hits.get(key) || []).filter(t => now - t < windowMs);
+            hits.set(key, list);
+            if (hits.size > 10000) hits.clear();
+            return list.length >= max;
+        },
+        hit(key, now = Date.now()) {
+            const list = hits.get(key) || [];
+            list.push(now);
+            hits.set(key, list);
+        },
+        reset(key) {
+            hits.delete(key);
+        },
+        clear() {
+            hits.clear();
         }
-        return next();
+    };
+}
+
+function loadOrCreateSecret(file) {
+    try {
+        const existing = fs.readFileSync(file, 'utf8').trim();
+        if (existing.length >= 32) return Buffer.from(existing, 'hex');
+    } catch (_) { /* first run */ }
+    const secret = crypto.randomBytes(32);
+    fs.writeFileSync(file, secret.toString('hex') + '\n', { encoding: 'utf8', mode: 0o600 });
+    return secret;
+}
+
+function sendError(res, status, message, code) {
+    return res.status(status).json({ success: false, error: code || message, message });
+}
+
+/**
+ * @param {{store: import('./accounts/store').AccountStore, dataDir?: string}} deps
+ */
+function createSecurity({ store, dataDir = config.DATA_DIR }) {
+    const secret = loadOrCreateSecret(path.join(dataDir, '.session_secret'));
+    const loginFailures = createLimiter(5, 10 * 60 * 1000);   // per IP + email
+    const loginPerIp = createLimiter(30, 10 * 60 * 1000);     // per IP, all emails
+    const signupPerIp = createLimiter(10, 60 * 60 * 1000);
+    let setupCode = null;
+
+    const sign = (payload) => crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+
+    function issueSession(user, now = Date.now()) {
+        const payload = `${user.id}.${user.sessionVersion || 1}.${now + SESSION_TTL_MS}.${crypto.randomBytes(8).toString('hex')}`;
+        return `${payload}.${sign(payload)}`;
     }
 
-    return res.status(401).json({
-        success: false,
-        error: 'Unauthorized',
-        message: 'Sign in to the dashboard, or send "X-Api-Key: <key>" / "Authorization: Bearer <key>".'
-    });
-}
+    /** Returns the signed-in user for a session token, or null. */
+    function verifySession(token, now = Date.now()) {
+        if (!token || typeof token !== 'string') return null;
+        const parts = token.split('.');
+        if (parts.length !== 5) return null;
+        const payload = parts.slice(0, 4).join('.');
+        if (!safeEqual(parts[4], sign(payload))) return null;
+        const [userId, version, expires] = parts;
+        if (!(parseInt(expires, 10) > now)) return null;
+        const user = store.getUser(userId);
+        if (!user || user.disabled) return null;
+        if (String(user.sessionVersion || 1) !== version) return null;
+        return user;
+    }
 
-/** Middleware for non-API protected resources (e.g. /uploads) */
-function requireAuth(req, res, next) {
-    if (hasValidApiKey(req.headers) || hasValidSession(req.headers)) return next();
-    return res.status(401).send('Unauthorized');
-}
+    function userFromHeaders(headers) {
+        return verifySession(parseCookies((headers || {}).cookie)[SESSION_COOKIE]);
+    }
 
-function loginRateLimited(ip, now = Date.now()) {
-    const list = (loginAttempts.get(ip) || []).filter(t => now - t < LOGIN_WINDOW_MS);
-    loginAttempts.set(ip, list);
-    return list.length >= LOGIN_MAX_ATTEMPTS;
-}
-
-function recordFailedLogin(ip, now = Date.now()) {
-    const list = loginAttempts.get(ip) || [];
-    list.push(now);
-    loginAttempts.set(ip, list);
-}
-
-function mountAuthRoutes(router) {
-    router.post('/auth/login', (req, res) => {
-        const ip = req.ip || 'unknown';
-        if (req.headers['x-requested-with'] !== 'XMLHttpRequest' ||
-            !sameOrigin(req.headers.origin || req.headers.referer, req.headers.host)) {
-            return res.status(403).json({ success: false, error: 'Cross-site request blocked' });
-        }
-        if (loginRateLimited(ip)) {
-            return res.status(429).json({ success: false, error: 'Too many attempts — try again in a few minutes' });
-        }
-        const key = req.body && req.body.apiKey;
-        if (!key || !safeEqual(key, resolveApiKey())) {
-            recordFailedLogin(ip);
-            return res.status(401).json({ success: false, error: 'Invalid API key' });
-        }
-        loginAttempts.delete(ip);
-        res.cookie(SESSION_COOKIE, issueSession(), {
+    function setSessionCookie(req, res, user) {
+        res.cookie(SESSION_COOKIE, issueSession(user), {
             httpOnly: true,
             sameSite: 'strict',
             secure: req.secure,
             maxAge: SESSION_TTL_MS,
             path: '/'
         });
-        return res.json({ success: true });
-    });
+    }
 
-    router.post('/auth/logout', (req, res) => {
+    function clearSessionCookie(res) {
         res.clearCookie(SESSION_COOKIE, { path: '/' });
-        res.json({ success: true });
-    });
+    }
 
-    router.get('/health', (req, res) => {
-        res.json({ status: 'ok', time: new Date().toISOString() });
-    });
+    function csrfOk(req) {
+        return req.headers['x-requested-with'] === 'XMLHttpRequest' &&
+            sameOrigin(req.headers.origin || req.headers.referer, req.headers.host);
+    }
 
-    router.get('/auth/status', (req, res) => {
-        res.json({ authenticated: hasValidApiKey(req.headers) || hasValidSession(req.headers) });
-    });
-}
+    // --------------------------------------------------------------
+    // First-run setup code (printed to the console until an admin exists)
+    // --------------------------------------------------------------
+    function ensureSetupCode() {
+        if (store.hasUsers()) {
+            setupCode = null;
+            return null;
+        }
+        if (!setupCode) setupCode = crypto.randomBytes(6).toString('hex').toUpperCase();
+        return setupCode;
+    }
 
-/** Socket.io allowRequest hook: same-origin + valid session/API key */
-function socketAllowRequest(req, callback) {
-    const headers = req.headers || {};
-    if (!sameOrigin(headers.origin, headers.host)) return callback('Cross-origin socket refused', false);
-    if (hasValidSession(headers) || hasValidApiKey(headers)) return callback(null, true);
-    return callback('Unauthorized', false);
-}
+    function checkSetupCode(code) {
+        const c = String(code || '').trim();
+        if (!c || store.hasUsers()) return false;
+        if (setupCode && safeEqual(c.toUpperCase(), setupCode)) return true;
+        // Upgraded installs can also use their existing API key
+        const ws = store.findWorkspaceByApiKey(c);
+        return Boolean(ws && ws.legacy);
+    }
 
-function securityHeaders(req, res, next) {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('Referrer-Policy', 'same-origin');
-    next();
-}
+    // --------------------------------------------------------------
+    // Express middleware
+    // --------------------------------------------------------------
+    function resolveWorkspace(req, user) {
+        const wanted = req.headers['x-workspace-id'];
+        if (wanted) {
+            const role = store.getRole(String(wanted), user.id);
+            if (!role) return { error: true };
+            return { workspace: store.getWorkspace(String(wanted)), role };
+        }
+        const first = store.listWorkspacesForUser(user.id)[0];
+        return first ? { workspace: store.getWorkspace(first.id), role: first.role } : { workspace: null, role: null };
+    }
 
-function _resetForTests() {
-    cachedKey = null;
-    sessionSecret = null;
-    loginAttempts.clear();
+    /** Authenticates every /api request that is not public. Sets req.auth. */
+    function authenticate(req, res, next) {
+        const key = extractApiKey(req.headers);
+        if (key) {
+            const ws = store.findWorkspaceByApiKey(key);
+            if (!ws) return sendError(res, 401, 'Invalid API key', 'Unauthorized');
+            req.auth = { type: 'apiKey', user: null, workspace: ws, role: 'admin' };
+            return next();
+        }
+
+        const user = userFromHeaders(req.headers);
+        if (!user) {
+            return sendError(res, 401,
+                'Sign in to the dashboard, or send "X-Api-Key: <workspace key>" / "Authorization: Bearer <key>".',
+                'Unauthorized');
+        }
+        const mutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+        if (mutating && !csrfOk(req)) return sendError(res, 403, 'Cross-site request blocked', 'Forbidden');
+
+        // A stale/foreign X-Workspace-Id only blocks workspace routes; account routes (/me, ...) still work
+        const resolved = resolveWorkspace(req, user);
+        req.auth = {
+            type: 'session',
+            user,
+            workspace: resolved.error ? null : resolved.workspace,
+            role: resolved.error ? null : resolved.role,
+            workspaceForbidden: Boolean(resolved.error)
+        };
+        return next();
+    }
+
+    function requireUser(req, res, next) {
+        if (!req.auth || !req.auth.user) return sendError(res, 403, 'This action needs a signed-in dashboard user, not an API key', 'Forbidden');
+        next();
+    }
+
+    function requireWorkspace(req, res, next) {
+        if (req.auth && req.auth.workspaceForbidden) {
+            return sendError(res, 403, 'You are not a member of this workspace', 'WORKSPACE_FORBIDDEN');
+        }
+        if (!req.auth || !req.auth.workspace) {
+            return sendError(res, 409, 'Create or join a workspace first', 'NO_WORKSPACE');
+        }
+        next();
+    }
+
+    function requireRole(minRole) {
+        return (req, res, next) => {
+            const role = req.auth && req.auth.role;
+            if (!role || ROLE_RANK[role] < ROLE_RANK[minRole]) {
+                return sendError(res, 403, `This action needs the ${minRole} role in this workspace`, 'Forbidden');
+            }
+            next();
+        };
+    }
+
+    function requireInstanceAdmin(req, res, next) {
+        if (!req.auth || !req.auth.user || !req.auth.user.isAdmin) {
+            return sendError(res, 403, 'Instance admins only', 'Forbidden');
+        }
+        next();
+    }
+
+    /** Protects /uploads/<workspaceId>/<file> */
+    function requireUploadAccess(req, res, next) {
+        const wsId = String(req.params.workspaceId || '');
+        const key = extractApiKey(req.headers);
+        if (key) {
+            const ws = store.findWorkspaceByApiKey(key);
+            if (ws && ws.id === wsId) return next();
+            return res.status(401).send('Unauthorized');
+        }
+        const user = userFromHeaders(req.headers);
+        if (user && store.getRole(wsId, user.id)) return next();
+        return res.status(401).send('Unauthorized');
+    }
+
+    /** Socket.io middleware: same-origin + authenticated + member of the requested workspace. */
+    function socketAuth(socket, next) {
+        const headers = socket.request.headers || {};
+        if (!sameOrigin(headers.origin, headers.host)) return next(new Error('Cross-origin socket refused'));
+        const hs = socket.handshake || {};
+        const key = extractApiKey(headers) || (hs.auth && hs.auth.apiKey);
+        if (key) {
+            const ws = store.findWorkspaceByApiKey(key);
+            if (!ws) return next(new Error('Unauthorized'));
+            socket.data = { userId: null, workspaceId: ws.id, role: 'admin' };
+            return next();
+        }
+        const user = userFromHeaders(headers);
+        if (!user) return next(new Error('Unauthorized'));
+        const wanted = hs.auth && hs.auth.workspaceId ? String(hs.auth.workspaceId) : null;
+        const role = wanted ? store.getRole(wanted, user.id) : null;
+        if (!role) return next(new Error('Forbidden'));
+        socket.data = { userId: user.id, workspaceId: wanted, role };
+        return next();
+    }
+
+    function _resetForTests() {
+        loginFailures.clear();
+        loginPerIp.clear();
+        signupPerIp.clear();
+    }
+
+    return {
+        SESSION_COOKIE,
+        issueSession,
+        verifySession,
+        userFromHeaders,
+        setSessionCookie,
+        clearSessionCookie,
+        csrfOk,
+        ensureSetupCode,
+        checkSetupCode,
+        authenticate,
+        requireUser,
+        requireWorkspace,
+        requireRole,
+        requireInstanceAdmin,
+        requireUploadAccess,
+        socketAuth,
+        limiters: { loginFailures, loginPerIp, signupPerIp },
+        _resetForTests
+    };
 }
 
 module.exports = {
+    createSecurity,
     SESSION_COOKIE,
-    apiAuth,
-    requireAuth,
-    mountAuthRoutes,
-    socketAllowRequest,
-    securityHeaders,
-    resolveApiKey,
-    issueSession,
-    verifySession,
     safeEqual,
     sameOrigin,
     parseCookies,
-    _resetForTests
+    extractApiKey,
+    securityHeaders,
+    sendError
 };

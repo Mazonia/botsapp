@@ -1,25 +1,36 @@
 const fs = require('fs');
 const path = require('path');
 const config = require('./config');
-const logger = require('./utils/logger');
 
+/**
+ * Serialized anti-ban send queue. One per workspace, so every WhatsApp number
+ * has its own pacing, warmup profile and persisted daily limit.
+ */
 class SendQueue {
-    constructor() {
+    /** @param {{dir: string, logger: object, emit: Function, settings: Function}} ctx */
+    constructor(ctx) {
+        this.ctx = ctx;
+        this.logger = ctx.logger;
         this.queue = [];
         this.isRunning = false;
         this.isPaused = false;
         this.dailyCount = 0;
         this.dailyDate = new Date().toDateString();
-        this.eventEmitter = null;
-        this.clientGetter = null;
+        this.dailyCountFile = path.join(ctx.dir, '.daily_count.json');
+        this.sessionStartFile = path.join(ctx.dir, '.session_start');
         this.loadDailyCount();
     }
 
-    // The daily anti-ban counter survives restarts, so restarting can't bypass WA_DAILY_LIMIT
+    get dailyLimit() {
+        const s = this.ctx.settings ? this.ctx.settings() : null;
+        return (s && s.dailyLimit) || config.DAILY_SEND_LIMIT;
+    }
+
+    // The daily anti-ban counter survives restarts, so restarting can't bypass the daily limit
     loadDailyCount() {
         try {
-            if (fs.existsSync(config.DAILY_COUNT_FILE)) {
-                const saved = JSON.parse(fs.readFileSync(config.DAILY_COUNT_FILE, 'utf8'));
+            if (fs.existsSync(this.dailyCountFile)) {
+                const saved = JSON.parse(fs.readFileSync(this.dailyCountFile, 'utf8'));
                 if (saved && saved.date === this.dailyDate && Number.isFinite(saved.count)) {
                     this.dailyCount = Math.max(0, saved.count);
                 }
@@ -29,24 +40,14 @@ class SendQueue {
 
     saveDailyCount() {
         try {
-            fs.writeFileSync(config.DAILY_COUNT_FILE, JSON.stringify({ date: this.dailyDate, count: this.dailyCount }));
+            fs.writeFileSync(this.dailyCountFile, JSON.stringify({ date: this.dailyDate, count: this.dailyCount }));
         } catch (err) {
-            logger.warn('AntiBan', `Could not persist daily send count: ${err.message}`);
+            this.logger.warn('AntiBan', `Could not persist daily send count: ${err.message}`);
         }
-    }
-
-    setEventEmitter(emitter) {
-        this.eventEmitter = emitter;
-    }
-
-    setClientGetter(fn) {
-        this.clientGetter = fn;
     }
 
     emitQueueChange() {
-        if (this.eventEmitter) {
-            this.eventEmitter('queue:update', this.getStats());
-        }
+        if (this.ctx.emit) this.ctx.emit('queue:update', this.getStats());
     }
 
     getDailySendCount() {
@@ -66,10 +67,14 @@ class SendQueue {
         return this.dailyCount;
     }
 
+    hasSessionStart() {
+        return fs.existsSync(this.sessionStartFile);
+    }
+
     getSessionAgeHours() {
         try {
-            if (fs.existsSync(config.SESSION_START_FILE)) {
-                const ts = parseInt(fs.readFileSync(config.SESSION_START_FILE, 'utf8'), 10);
+            if (fs.existsSync(this.sessionStartFile)) {
+                const ts = parseInt(fs.readFileSync(this.sessionStartFile, 'utf8'), 10);
                 return (Date.now() - ts) / (1000 * 60 * 60);
             }
         } catch (_) {}
@@ -78,18 +83,16 @@ class SendQueue {
 
     recordSessionStart() {
         try {
-            fs.writeFileSync(config.SESSION_START_FILE, String(Date.now()));
-            logger.antiBan('New WhatsApp session recorded. Warmup delays active.');
+            fs.writeFileSync(this.sessionStartFile, String(Date.now()));
+            this.logger.antiBan('New WhatsApp session recorded. Warmup delays active.');
         } catch (err) {
-            logger.error('AntiBan', 'Failed to write session start file', err.message);
+            this.logger.error('AntiBan', 'Failed to write session start file', err.message);
         }
     }
 
     resetSessionAge() {
         try {
-            if (fs.existsSync(config.SESSION_START_FILE)) {
-                fs.unlinkSync(config.SESSION_START_FILE);
-            }
+            if (fs.existsSync(this.sessionStartFile)) fs.unlinkSync(this.sessionStartFile);
             this.dailyCount = 0;
             this.saveDailyCount();
             this.emitQueueChange();
@@ -131,7 +134,9 @@ class SendQueue {
     }
 
     async sleep(ms) {
-        return new Promise(resolve => setTimeout(resolve, ms));
+        return new Promise(resolve => {
+            this._sleepTimer = setTimeout(resolve, ms);
+        });
     }
 
     async randomDelay(minMs, maxMs) {
@@ -141,6 +146,10 @@ class SendQueue {
 
     enqueue({ taskFn, priority = 'normal', meta = {} }) {
         return new Promise((resolve, reject) => {
+            if (this.stopped) {
+                reject(new Error('This workspace has been shut down'));
+                return;
+            }
             const job = {
                 id: 'job_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
                 priority,
@@ -163,7 +172,7 @@ class SendQueue {
                 this.queue.push(job);
             }
 
-            logger.antiBan(`Job enqueued (${priority}): ${meta.to || 'unknown'}, queue size: ${this.queue.length}`);
+            this.logger.antiBan(`Job enqueued (${priority}): ${meta.to || 'unknown'}, queue size: ${this.queue.length}`);
             this.emitQueueChange();
             this.process();
         });
@@ -176,12 +185,13 @@ class SendQueue {
 
         this.isRunning = true;
 
-        while (this.queue.length > 0 && !this.isPaused) {
+        while (this.queue.length > 0 && !this.isPaused && !this.stopped) {
             const currentDaily = this.getDailySendCount();
-            if (currentDaily >= config.DAILY_SEND_LIMIT) {
-                logger.warn('AntiBan', `Daily limit of ${config.DAILY_SEND_LIMIT} reached. Queue paused until midnight.`);
-                const err = new Error(`Daily send limit (${config.DAILY_SEND_LIMIT}) reached. Paused to prevent WhatsApp ban.`);
-                
+            const limit = this.dailyLimit;
+            if (currentDaily >= limit) {
+                this.logger.warn('AntiBan', `Daily limit of ${limit} reached. Queue paused until midnight.`);
+                const err = new Error(`Daily send limit (${limit}) reached. Paused to prevent WhatsApp ban.`);
+
                 // Reject all remaining jobs in queue
                 while (this.queue.length > 0) {
                     const droppedJob = this.queue.shift();
@@ -198,14 +208,14 @@ class SendQueue {
                 this.incrementDailyCount();
                 job.resolve(result);
             } catch (err) {
-                logger.error('AntiBan', `Job ${job.id} failed:`, err.message);
+                this.logger.error('AntiBan', `Job ${job.id} failed:`, err.message);
                 job.reject(err);
             }
 
             // Human delay before next job if there are more jobs
-            if (this.queue.length > 0 && !this.isPaused) {
+            if (this.queue.length > 0 && !this.isPaused && !this.stopped) {
                 const spacing = this.getInterMessageDelay();
-                logger.antiBan(`Waiting ${spacing.label} before next message. Remaining: ${this.queue.length}`);
+                this.logger.antiBan(`Waiting ${spacing.label} before next message. Remaining: ${this.queue.length}`);
                 await this.randomDelay(spacing.min, spacing.max);
             }
         }
@@ -216,43 +226,50 @@ class SendQueue {
 
     pause() {
         this.isPaused = true;
-        logger.warn('AntiBan', 'Send queue manually paused.');
+        this.logger.warn('AntiBan', 'Send queue manually paused.');
         this.emitQueueChange();
     }
 
     resume() {
         if (this.isPaused) {
             this.isPaused = false;
-            logger.info('AntiBan', 'Send queue resumed.');
+            this.logger.info('AntiBan', 'Send queue resumed.');
             this.emitQueueChange();
             this.process();
         }
     }
 
-    clear() {
+    clear(reason = 'Queue was cleared by administrator') {
         const droppedCount = this.queue.length;
-        const err = new Error('Queue was cleared by administrator');
+        const err = new Error(reason);
         while (this.queue.length > 0) {
             const j = this.queue.shift();
             j.reject(err);
         }
-        logger.warn('AntiBan', `Cleared ${droppedCount} jobs from queue.`);
+        this.logger.warn('AntiBan', `Cleared ${droppedCount} jobs from queue.`);
         this.emitQueueChange();
         return droppedCount;
     }
 
+    /** Called when the workspace is deleted: rejects pending jobs and stops pacing timers. */
+    stop() {
+        this.stopped = true;
+        if (this._sleepTimer) clearTimeout(this._sleepTimer);
+        this.clear('This workspace has been shut down');
+    }
+
     getStats() {
+        const age = this.getSessionAgeHours();
         return {
             queue_size: this.queue.length,
             is_processing: this.isRunning,
             is_paused: this.isPaused,
             daily_count: this.getDailySendCount(),
-            daily_limit: config.DAILY_SEND_LIMIT,
-            session_age_hours: this.getSessionAgeHours() > 999 ? null : parseFloat(this.getSessionAgeHours().toFixed(1)),
+            daily_limit: this.dailyLimit,
+            session_age_hours: age >= 999 ? null : parseFloat(age.toFixed(1)),
             delay_profile: this.getInterMessageDelay()
         };
     }
 }
 
-module.exports = new SendQueue();
-
+module.exports = SendQueue;

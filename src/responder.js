@@ -1,69 +1,69 @@
-const fs = require('fs');
 const path = require('path');
-const config = require('./config');
-const logger = require('./utils/logger');
+const crypto = require('crypto');
+const { readJson, writeJson } = require('./utils/jsonStore');
 const phoneUtils = require('./utils/phone');
 
-const responderFilePath = path.join(config.DATA_DIR, 'autoresponder.json');
+const TRIGGER_TYPES = ['contains', 'exact', 'startsWith', 'regex'];
 
+// Starter rules for a new workspace. They start disabled so linking a number never
+// makes it auto-reply to real customers until the team chooses to.
+function starterRules() {
+    return [
+        {
+            id: 'rule_welcome',
+            name: 'Welcome & Info Trigger',
+            enabled: false,
+            triggerType: 'contains',
+            keywords: ['hello', 'hi', 'hey', 'start', 'info'],
+            responseType: 'text',
+            responseText: '👋 Hello {name}! Thank you for contacting us.\n\n🤖 This is an automated response.\n\nReply with *HELP* for options.',
+            cooldownSeconds: 300,
+            createdAt: new Date().toISOString()
+        },
+        {
+            id: 'rule_help',
+            name: 'Help Menu',
+            enabled: false,
+            triggerType: 'exact',
+            keywords: ['help', 'menu', 'options'],
+            responseType: 'text',
+            responseText: '📋 *Menu Options:*\n\n1️⃣ Account Support\n2️⃣ Product & Service Details\n3️⃣ Talk to an Agent\n\nPlease let us know how we can assist you!',
+            cooldownSeconds: 60,
+            createdAt: new Date().toISOString()
+        }
+    ];
+}
+
+/** Keyword auto-responder for one workspace. */
 class AutoResponder {
-    constructor() {
+    /** @param {{dir: string, logger: object, settings: Function, queue: object, whatsapp: object}} ctx */
+    constructor(ctx) {
+        this.ctx = ctx;
+        this.logger = ctx.logger;
+        this.file = path.join(ctx.dir, 'autoresponder.json');
+        this.contactCooldowns = new Map(); // `${phone}_${ruleId}` -> lastResponseTimestamp
         this.rules = this.loadRules();
-        this.contactCooldowns = new Map(); // phone -> lastResponseTimestamp
-        this.whatsappClient = null;
-        this.queue = null;
-    }
-
-    init(whatsappClient, queue) {
-        this.whatsappClient = whatsappClient;
-        this.queue = queue;
     }
 
     loadRules() {
         try {
-            if (fs.existsSync(responderFilePath)) {
-                const data = JSON.parse(fs.readFileSync(responderFilePath, 'utf8'));
-                if (Array.isArray(data)) return data;
-            }
+            const data = readJson(this.file, null);
+            if (Array.isArray(data)) return data;
         } catch (err) {
-            logger.error('AutoResponder', 'Failed to load rules:', err.message);
+            this.logger.error('AutoResponder', 'Failed to load rules:', err.message);
+            return [];
         }
-
-        // Default initial rule
-        const defaults = [
-            {
-                id: 'rule_welcome',
-                name: 'Welcome & Info Trigger',
-                enabled: true,
-                triggerType: 'contains',
-                keywords: ['hello', 'hi', 'hey', 'start', 'info'],
-                responseType: 'text',
-                responseText: '👋 Hello! Thank you for contacting us.\n\n🤖 This is an automated response from *BotsApp Gateway*.\n\nReply with *HELP* for options or visit our portal for more details.',
-                cooldownSeconds: 300,
-                createdAt: new Date().toISOString()
-            },
-            {
-                id: 'rule_help',
-                name: 'Help Menu',
-                enabled: true,
-                triggerType: 'exact',
-                keywords: ['help', 'menu', 'options'],
-                responseType: 'text',
-                responseText: '📋 *BotsApp Menu Options:*\n\n1️⃣ Account Support\n2️⃣ Course Details & Onboarding\n3️⃣ Talk to an Agent\n\nPlease let us know how we can assist you!',
-                cooldownSeconds: 60,
-                createdAt: new Date().toISOString()
-            }
-        ];
+        const defaults = starterRules();
         this.saveRules(defaults);
         return defaults;
     }
 
     saveRules(rules = this.rules) {
         try {
-            fs.writeFileSync(responderFilePath, JSON.stringify(rules, null, 2));
+            writeJson(this.file, rules);
             this.rules = rules;
         } catch (err) {
-            logger.error('AutoResponder', 'Failed to save rules:', err.message);
+            this.logger.error('AutoResponder', 'Failed to save rules:', err.message);
         }
     }
 
@@ -71,50 +71,61 @@ class AutoResponder {
         return this.rules;
     }
 
+    sanitize(ruleData, base = {}) {
+        const keywordsIn = ruleData.keywords !== undefined ? ruleData.keywords : base.keywords;
+        const keywords = (Array.isArray(keywordsIn) ? keywordsIn : String(keywordsIn || '').split(','))
+            .map(k => String(k).trim().toLowerCase())
+            .filter(Boolean)
+            .slice(0, 50);
+        const triggerType = TRIGGER_TYPES.includes(ruleData.triggerType) ? ruleData.triggerType : (base.triggerType || 'contains');
+        if (triggerType === 'regex') {
+            try { new RegExp(keywords[0] || ''); } catch (_) { throw new Error('Invalid regular expression'); }
+        }
+        return {
+            name: String(ruleData.name ?? base.name ?? 'Untitled Rule').slice(0, 100),
+            enabled: ruleData.enabled !== undefined ? Boolean(ruleData.enabled) : (base.enabled ?? true),
+            triggerType,
+            keywords,
+            responseType: ruleData.responseType === 'media' ? 'media' : (ruleData.responseType || base.responseType || 'text'),
+            responseText: String(ruleData.responseText ?? base.responseText ?? '').slice(0, 4096),
+            mediaUrl: ruleData.mediaUrl !== undefined ? (ruleData.mediaUrl || null) : (base.mediaUrl || null),
+            cooldownSeconds: Math.max(0, parseInt(ruleData.cooldownSeconds ?? base.cooldownSeconds ?? 180, 10) || 0)
+        };
+    }
+
     addRule(ruleData) {
-        const id = 'rule_' + Date.now().toString(36);
         const rule = {
-            id,
-            name: ruleData.name || 'Untitled Rule',
-            enabled: ruleData.enabled !== false,
-            triggerType: ruleData.triggerType || 'contains',
-            keywords: Array.isArray(ruleData.keywords) 
-                ? ruleData.keywords.map(k => String(k).trim().toLowerCase()) 
-                : [String(ruleData.keywords || '').trim().toLowerCase()],
-            responseType: ruleData.responseType || 'text',
-            responseText: ruleData.responseText || '',
-            mediaUrl: ruleData.mediaUrl || null,
-            cooldownSeconds: parseInt(ruleData.cooldownSeconds || '180', 10),
+            id: 'rule_' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'),
+            ...this.sanitize(ruleData),
             createdAt: new Date().toISOString()
         };
-        this.rules.push(rule);
-        this.saveRules();
-        logger.info('AutoResponder', `Added rule: ${rule.name}`);
+        this.saveRules([...this.rules, rule]);
+        this.logger.info('AutoResponder', `Added rule: ${rule.name}`);
         return rule;
     }
 
     updateRule(id, updates) {
         const index = this.rules.findIndex(r => r.id === id);
         if (index === -1) return null;
-
-        this.rules[index] = {
-            ...this.rules[index],
-            ...updates,
-            id // Protect ID
-        };
-        this.saveRules();
-        return this.rules[index];
+        const next = [...this.rules];
+        next[index] = { ...next[index], ...this.sanitize(updates, next[index]), id };
+        this.saveRules(next);
+        return next[index];
     }
 
     deleteRule(id) {
-        this.rules = this.rules.filter(r => r.id !== id);
-        this.saveRules();
-        logger.info('AutoResponder', `Deleted rule: ${id}`);
+        this.saveRules(this.rules.filter(r => r.id !== id));
+        this.logger.info('AutoResponder', `Deleted rule: ${id}`);
         return true;
     }
 
+    isEnabled() {
+        const s = this.ctx.settings ? this.ctx.settings() : null;
+        return !s || s.autoResponderEnabled !== false;
+    }
+
     async handleIncomingMessage(msg) {
-        if (!config.AUTO_RESPONDER_ENABLED) return;
+        if (!this.isEnabled()) return;
         if (!msg || msg.fromMe) return; // Do not respond to self
 
         // Skip group messages by default to prevent spamming groups
@@ -125,59 +136,45 @@ class AutoResponder {
 
         const senderPhone = phoneUtils.cleanPhoneFromJid(msg.from);
 
-        // Find first matching enabled rule
         for (const rule of this.rules) {
-            if (!rule.enabled) continue;
+            if (!rule.enabled || !this.testMatch(body, rule)) continue;
 
-            const isMatch = this.testMatch(body, rule);
-            if (isMatch) {
-                // Check cooldown for this contact and rule
-                const cooldownKey = `${senderPhone}_${rule.id}`;
-                const lastTrigger = this.contactCooldowns.get(cooldownKey) || 0;
-                const now = Date.now();
-
-                if (now - lastTrigger < (rule.cooldownSeconds || 60) * 1000) {
-                    logger.antiBan(`Auto-responder skipped for ${senderPhone} (cooldown active)`);
-                    return;
-                }
-
-                this.contactCooldowns.set(cooldownKey, now);
-
-                // Format response variables
-                const contact = await msg.getContact().catch(() => null);
-                const pushname = contact?.pushname || contact?.name || 'there';
-                const formattedResponse = rule.responseText
-                    .replace(/\{name\}/gi, pushname)
-                    .replace(/\{phone\}/gi, senderPhone)
-                    .replace(/\{time\}/gi, new Date().toLocaleTimeString())
-                    .replace(/\{date\}/gi, new Date().toLocaleDateString());
-
-                logger.info('AutoResponder', `Triggered rule [${rule.name}] for ${senderPhone}`);
-
-                // Queue the auto-reply safely
-                if (this.whatsappClient && this.queue) {
-                    this.queue.enqueue({
-                        priority: 'normal',
-                        meta: { to: senderPhone, category: 'autoresponder', rule: rule.name },
-                        taskFn: async () => {
-                            if (rule.responseType === 'media' && rule.mediaUrl) {
-                                return this.whatsappClient.sendMediaMessage(
-                                    senderPhone,
-                                    rule.mediaUrl,
-                                    'attachment',
-                                    null,
-                                    formattedResponse
-                                );
-                            } else {
-                                return this.whatsappClient.sendTextMessage(senderPhone, formattedResponse);
-                            }
-                        }
-                    }).catch(err => {
-                        logger.error('AutoResponder', 'Failed to send auto-reply:', err.message);
-                    });
-                }
-                break; // Handled by first matching rule
+            const cooldownKey = `${senderPhone}_${rule.id}`;
+            const lastTrigger = this.contactCooldowns.get(cooldownKey) || 0;
+            const now = Date.now();
+            if (now - lastTrigger < (rule.cooldownSeconds || 60) * 1000) {
+                this.logger.antiBan(`Auto-responder skipped for ${senderPhone} (cooldown active)`);
+                return;
             }
+            if (this.contactCooldowns.size > 5000) this.contactCooldowns.clear();
+            this.contactCooldowns.set(cooldownKey, now);
+
+            const contact = await msg.getContact().catch(() => null);
+            const pushname = contact?.pushname || contact?.name || 'there';
+            const formattedResponse = rule.responseText
+                .replace(/\{name\}/gi, pushname)
+                .replace(/\{phone\}/gi, senderPhone)
+                .replace(/\{time\}/gi, new Date().toLocaleTimeString())
+                .replace(/\{date\}/gi, new Date().toLocaleDateString());
+
+            this.logger.info('AutoResponder', `Triggered rule [${rule.name}] for ${senderPhone}`);
+
+            const { queue, whatsapp } = this.ctx;
+            // Reply to the exact chat id (works for @lid contacts too)
+            const replyTo = msg.from;
+            queue.enqueue({
+                priority: 'normal',
+                meta: { to: senderPhone, category: 'autoresponder', rule: rule.name },
+                taskFn: async () => {
+                    if (rule.responseType === 'media' && rule.mediaUrl) {
+                        return whatsapp.sendMediaMessage(replyTo, rule.mediaUrl, 'attachment', null, formattedResponse);
+                    }
+                    return whatsapp.sendTextMessage(replyTo, formattedResponse);
+                }
+            }).catch(err => {
+                this.logger.error('AutoResponder', 'Failed to send auto-reply:', err.message);
+            });
+            break; // Handled by first matching rule
         }
     }
 
@@ -192,8 +189,7 @@ class AutoResponder {
                 return keywords.some(k => text.startsWith(k.toLowerCase()));
             case 'regex':
                 try {
-                    const regex = new RegExp(keywords[0], 'i');
-                    return regex.test(text);
+                    return new RegExp(keywords[0], 'i').test(text);
                 } catch (_) {
                     return false;
                 }
@@ -204,5 +200,4 @@ class AutoResponder {
     }
 }
 
-module.exports = new AutoResponder();
-
+module.exports = AutoResponder;

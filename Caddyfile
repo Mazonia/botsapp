@@ -1,0 +1,8 @@
+# Used by `docker compose --profile https up -d`.
+# Caddy gets and renews a free Let's Encrypt certificate for $DOMAIN automatically.
+{$DOMAIN} {
+    encode gzip
+    # Caddy forwards the original Host header, which BotsApp uses for its same-origin checks,
+    # and supports the WebSocket upgrade used by the live dashboard.
+    reverse_proxy botsapp:3001
+}

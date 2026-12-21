@@ -1,28 +1,35 @@
-# BotsApp - Enterprise Standalone WhatsApp Gateway
+# BotsApp - Self-Hosted Multi-User WhatsApp Gateway
 
-> Standalone, self-hosted WhatsApp Web REST API gateway, Anti-Ban 2.0 pacing queue, multi-format media delivery, CSV bulk broadcaster, and keyword auto-responder microservice.
+> Self-hosted WhatsApp Web REST API gateway with a multi-user web dashboard. Each workspace links its own WhatsApp number and has its own team (owner/admin/agent), API key, webhooks, anti-ban queue, broadcaster and keyword auto-responder.
 
 ## Project Overview
 - **Name:** BotsApp
 - **Repository:** https://github.com/Mazonia/botsapp
 - **License:** MIT
-- **Runtime:** Node.js (v18+)
-- **Core Engine:** Puppeteer + whatsapp-web.js (headless Chromium automation with LocalAuth session persistence)
-- **Primary Use Cases:** E-commerce notifications, LMS student reminders, CRM messaging, OTP alerts, customer support live chat, bulk campaigns without per-conversation fees.
+- **Runtime:** Node.js (v20+)
+- **Core Engine:** Puppeteer + whatsapp-web.js (one headless Chromium with LocalAuth session per workspace)
+- **Primary Use Cases:** E-commerce notifications, LMS student reminders, CRM messaging, OTP alerts, team customer support inbox, bulk campaigns without per-conversation fees.
 
 ## Key Capabilities
-- **Dual Identifier Addressing:** Native support for both traditional international E.164 phone numbers (e.g. `+23324XXXXXXX`) and modern WhatsApp username handles (e.g. `@johndoe`).
-- **Anti-Ban 2.0 Protection:** Serialized FIFO send queue with human typing delays, progressive session warmup profiles, and daily send limits.
-- **Multi-Format Messaging:** Formatted markdown text, images, videos, audio/voice notes (PTT), documents/PDFs, interactive polls, GPS location pins, and contact cards.
-- **Message Search and Retrieval:** Full-text message search across all conversations and inside specific chats.
-- **Keyword Auto-Responder:** Rule-based chatbot with cooldown delays and dynamic tag replacement (`{name}`, `{time}`, `{date}`).
-- **Bulk Broadcaster:** Broadcast engine with drag-and-drop CSV parsing, column auto-detection, and pacing sliders.
-- **HMAC Signed Webhooks:** Dispatches inbound messages, ACK status updates (sent, delivered, read), and session lifecycle events with SHA-256 signatures.
+- **Workspaces and Teams:** Many WhatsApp numbers on one server, fully isolated. Invite teammates by link with owner, admin or agent roles.
+- **Dual Identifier Addressing:** International E.164 phone numbers (e.g. `+23324XXXXXXX`) and WhatsApp username handles (e.g. `@johndoe`).
+- **Anti-Ban 2.0 Protection:** Serialized send queue per workspace with human typing delays, warmup profiles and a daily send limit.
+- **Multi-Format Messaging:** Markdown text, images, videos, audio/voice notes (PTT), documents/PDFs, polls, locations and contact cards.
+- **Message Search and Retrieval:** Full-text message search across conversations and inside specific chats.
+- **Keyword Auto-Responder:** Rule-based chatbot with cooldowns and tags (`{name}`, `{time}`, `{date}`).
+- **Bulk Broadcaster:** CSV parsing, column auto-detection and pacing.
+- **HMAC Signed Webhooks:** Inbound messages, ACK updates and session events, signed with a per-workspace secret.
+
+## Authentication
+- Send the **workspace API key** as `X-Api-Key: <key>` or `Authorization: Bearer <key>`.
+- The key decides which workspace (and WhatsApp number) a request uses. Create keys in the dashboard under Team & Settings.
 
 ## Quick API Reference
 
 ### Health and Status
-- `GET /api/status` - Live gateway status, session health, QR code base64 string, and queue metrics.
+- `GET /api/health` - Public liveness check.
+- `GET /api/status` - Workspace gateway status (`session_state`), queue metrics and QR code.
+- `POST /api/session/start` - Start the WhatsApp engine (QR code if no phone is linked).
 
 ### Sending Messages
 - `POST /api/send` - Send queued text message to phone number or @username.
@@ -33,12 +40,12 @@
     "priority": "normal"
   }
   ```
-- `POST /api/messages/media` - Send image, video, audio, or document (multipart form or JSON URL).
+- `POST /api/messages/media` - Send image, video, audio, or document (multipart upload, http(s) URL, or data: URL).
 - `POST /api/messages/poll` - Send interactive poll with single or multiple choice.
 - `POST /api/messages/location` - Send GPS location pin.
 
 ### Search and Verification
-- `GET /api/messages/search?query=invoice` - Full-text search across all WhatsApp messages.
+- `GET /api/messages/search?query=invoice` - Full-text search across the workspace's WhatsApp messages.
 - `POST /api/check-number` - Verify if a phone number or @username is registered on WhatsApp.
 - `POST /api/contacts/validate-bulk` - Validate a list of numbers or @usernames.
 
@@ -54,7 +61,7 @@
 ```bash
 curl -X POST http://localhost:3001/api/send \
   -H "Content-Type: application/json" \
-  -H "X-Api-Key: your_optional_secret_key" \
+  -H "X-Api-Key: ba_your_workspace_key" \
   -d '{"phone": "233241234567", "message": "Class starts in 30 minutes! 🚀"}'
 ```
 
@@ -62,7 +69,7 @@ curl -X POST http://localhost:3001/api/send \
 ```javascript
 const response = await fetch('http://localhost:3001/api/send', {
   method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
+  headers: { 'Content-Type': 'application/json', 'X-Api-Key': 'ba_your_workspace_key' },
   body: JSON.stringify({
     phone: '@username_or_number',
     message: 'Hello from Node.js!',
@@ -75,6 +82,6 @@ console.log(data);
 
 ### PHP / Laravel
 ```php
-$client = new \BotsApp\BotsAppClient('http://localhost:3001', 'optional_api_key');
-$result = $client->send('233241234567', 'Your OTP is: *948271*', 'high');
+$client = new \App\Services\BotsAppClient('http://localhost:3001', 'ba_your_workspace_key');
+$result = $client->sendMessage('233241234567', 'Your OTP is: *948271*', 'high');
 ```

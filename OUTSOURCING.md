@@ -37,31 +37,40 @@ BotsApp is built with modern, battle-tested technologies designed for 24/7 relia
 ```
 botsapp/
 ├── src/
-│   ├── index.js              # Express + Socket.io Server Entrypoint
+│   ├── index.js              # Express + Socket.io server (createServer), workspace socket rooms
 │   ├── config.js             # Environment Configuration and Directory Setup
-│   ├── whatsapp.js           # Core WhatsApp Web.js Client Wrapper
-│   ├── queue.js              # Anti-Ban 2.0 Send Queue (Typing Delay and Rate Limiting)
-│   ├── webhooks.js           # Multi-Destination Webhook Dispatcher
-│   ├── responder.js          # Chatbot and Keyword Auto-Responder Engine
-│   ├── campaigns.js          # Bulk Broadcast Campaign Manager
+│   ├── security.js           # Sessions, workspace API keys, roles, CSRF and socket auth
+│   ├── accounts/
+│   │   ├── store.js          # Users, workspaces, members, invites, instance settings (JSON files)
+│   │   └── passwords.js      # scrypt password hashing
+│   ├── workspaces/
+│   │   ├── runtime.js        # Everything one workspace owns (gateway, queue, webhooks, bot, campaigns)
+│   │   └── manager.js        # Starts/stops workspaces, upgrade path from the single-user v2
+│   ├── whatsapp.js           # WhatsApp Web.js client wrapper (one per workspace)
+│   ├── queue.js              # Anti-Ban 2.0 Send Queue (one per workspace)
+│   ├── webhooks.js           # Webhook dispatcher and HMAC signing (one per workspace)
+│   ├── responder.js          # Keyword auto-responder (one per workspace)
+│   ├── campaigns.js          # Bulk broadcast campaigns (one per workspace)
 │   ├── routes/
-│   │   └── api.js            # REST API (Backward-Compatible and Extended Endpoints)
-│   ├── middleware/
-│   │   └── auth.js           # API Key Protection Middleware
+│   │   ├── account.js        # Sign-in, setup, sign-up, invites, team, API keys, server admin
+│   │   └── api.js            # Gateway REST API, scoped to the caller's workspace
 │   └── utils/
-│       ├── logger.js         # Unified Console and File Logger + Live Stream Buffer
+│       ├── logger.js         # Console/file logger + per-workspace live stream buffer
+│       ├── urlSafety.js      # Blocks metadata/private-network URLs for webhooks and media
+│       ├── jsonStore.js      # Atomic JSON file writes
 │       └── phone.js          # Phone Normalization and JID Resolution
 ├── public/                   # Single Page App Dashboard
-│   ├── index.html            # Main Dashboard UI (Dual Theme + Tooltips)
-│   ├── css/custom.css        # Light / Dark Glassmorphism Styling
+│   ├── index.html            # Dashboard UI (workspace switcher, team & admin tabs)
+│   ├── login.html            # Sign in, first-run setup, sign-up and invite acceptance
+│   ├── css/custom.css        # Light / Dark styling and role-based visibility
 │   └── js/app.js             # Dashboard Controller, CSV Parsers, and Socket Handlers
 ├── sdk/
 │   └── BotsAppClient.php     # Drop-in Laravel / PHP Service
 ├── docs/
 │   ├── openapi.json          # OpenAPI 3.0 / Swagger Schema
 │   └── postman.json          # Postman Collection v2.1
-├── data/                     # Persistent JSON Storage (Campaigns, Webhooks, Rules)
-├── uploads/                  # Temporary file upload directory for media messages
+├── data/                     # users.json, workspaces.json, invites.json + data/workspaces/<id>/ per workspace
+├── uploads/                  # uploads/<workspace id>/ temporary media files
 └── logs/                     # Persistent rotating log files
 ```
 
@@ -72,18 +81,23 @@ botsapp/
 When developing or maintaining BotsApp, all contributors must adhere to these security requirements:
 
 ### Authentication and Authorization
-- **API Keys:** Production deployments should always configure `API_KEY` in `.env`.
-- API endpoints check the `X-Api-Key` or `Authorization: Bearer <key>` headers.
-- Static dashboard assets and health check endpoints remain accessible for monitoring.
+- **Dashboard users** sign in with email and password (scrypt hashes, signed HttpOnly cookies). The browser picks a workspace with the `X-Workspace-Id` header; membership is checked on every request.
+- **Integrations** use a workspace API key in `X-Api-Key` or `Authorization: Bearer <key>`. A key only reaches its own workspace and acts with the admin role there. Keys are stored hashed.
+- **Roles:** guard new routes with `security.requireRole('admin')` (or `'owner'`). Agents may only chat, send and look things up.
+- **Never use module-level state for workspace data.** Everything a workspace owns hangs off its `WorkspaceRuntime` (`req.rt` inside `routes/api.js`), so tenants stay isolated.
+- `/api/health` and `/api/auth/status` are public for monitoring and the sign-in page.
 
 ### Webhook Signatures
-- When `WEBHOOK_SECRET` is defined, every dispatched webhook includes an `X-Hub-Signature-256` header.
+- Every workspace has its own signing secret (Team & Settings). Dispatched webhooks include `X-Hub-Signature-256` and `X-BotsApp-Workspace` headers.
 - Receiving systems should compute `hash_hmac('sha256', $rawBody, $secret)` to authenticate the payload.
 
+### Outgoing URLs
+- Webhook and media URLs go through `utils/urlSafety.js`. Never pass user input to `fs` or to `MessageMedia.fromFilePath`; uploaded files are passed internally as `{ path }`.
+
 ### Credential Protection
-- WhatsApp authentication tokens stored in `.wwebjs_auth/` contain active session cookies.
-- Never commit `.wwebjs_auth/`, `.env`, or `.session_start` to any public or private git repository.
-- Temporary files uploaded to `uploads/` should be scrubbed after transmission.
+- WhatsApp authentication tokens stored in `.wwebjs_auth/` contain active session cookies (one folder per workspace).
+- Never commit `.wwebjs_auth/`, `.env`, or anything in `data/` to any public or private git repository.
+- Uploaded files are deleted after they are sent.
 
 ### Input Sanitization
 - All telephone parameters must pass through `phoneUtils.normalizePhoneNumber()` to ensure digits conform to the E.164 standard.
@@ -121,9 +135,11 @@ npm start
 - Or run in background: `node start_detached.js`
 
 ### Accessing the Dashboard and API
-- **Web Dashboard:** `http://localhost:3001`
-- **Health Check:** `http://localhost:3001/api/status`
-- **QR Code Stream:** `http://localhost:3001/api/qr.png`
+- **Web Dashboard:** `http://localhost:3001` (first start: create the admin with the setup code printed in the console)
+- **Health Check:** `http://localhost:3001/api/health`
+- **Workspace Status:** `http://localhost:3001/api/status` (needs a workspace API key or a dashboard session)
+- **QR Code Stream:** `http://localhost:3001/api/qr.png` (admins / API keys only)
+- **Tests:** `npm test` boots the server in throwaway folders without launching WhatsApp.
 
 ---
 
@@ -165,9 +181,10 @@ BotsApp can dispatch events to multiple HTTP endpoints simultaneously (including
 GeekByte LMS or any Laravel application can connect to BotsApp in 2 minutes:
 
 1. Copy `sdk/BotsAppClient.php` into your Laravel app: `app/Services/BotsAppClient.php`.
-2. In `.env`, add:
+2. In `config/services.php` / `.env`, set the BotsApp URL and the workspace API key from **Team & Settings** (`services.whatsapp.bot_url` and `services.whatsapp.api_key`):
    ```env
    WHATSAPP_BOT_URL=http://127.0.0.1:3001
+   WHATSAPP_API_KEY=ba_your_workspace_key
    ```
 3. Use anywhere in Laravel:
    ```php
@@ -183,8 +200,8 @@ GeekByte LMS or any Laravel application can connect to BotsApp in 2 minutes:
 
 When assigning tasks to contractors or new team members, here are the recommended areas of enhancement:
 
-1. **Multi-Session Support:**
-   - Allow managing multiple phone numbers simultaneously by namespacing `LocalAuth` sessions (`/sessions/:id/qr`, `/sessions/:id/send`).
+1. **Email Delivery (optional):**
+   - Send invite links and password resets by SMTP when configured (today they are copy-paste links).
 2. **AI LLM Integration Hook:**
    - Integrate OpenAI or Google Gemini into `src/responder.js` for intelligent conversational auto-replies.
 3. **Message Scheduling:**

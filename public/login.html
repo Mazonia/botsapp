@@ -4,49 +4,186 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>BotsApp — Sign in</title>
+    <script>
+        // Follow the dashboard's saved theme before first paint
+        try { if (localStorage.getItem('botsapp-theme') === 'light') document.documentElement.classList.add('light'); } catch (_) {}
+    </script>
     <style>
-        :root { --bg:#0b1220; --card:#111a2e; --border:#22304d; --text:#e5ecf6; --muted:#8a9bb8; --accent:#22c55e; --danger:#f87171; }
+        :root { --bg:#0b1220; --card:#111a2e; --border:#22304d; --text:#e5ecf6; --muted:#8a9bb8; --input:#0d1526;
+                --accent:#22c55e; --accent-text:#06210f; --danger:#f87171; --info-bg:rgba(34,197,94,.1); }
+        :root.light { --bg:#f1f5f9; --card:#ffffff; --border:#d7dee9; --text:#0f172a; --muted:#5b6b84; --input:#f8fafc;
+                      --accent:#059669; --accent-text:#ffffff; --danger:#dc2626; --info-bg:rgba(5,150,105,.08); }
         * { box-sizing: border-box; }
         body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text);
                font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; padding:16px; }
-        form { width:100%; max-width:360px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:28px 24px; }
+        .card { width:100%; max-width:380px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:28px 24px; }
         h1 { font-size:1.15rem; margin:0 0 4px; } h1 span { color:var(--accent); }
-        p { color:var(--muted); font-size:.85rem; margin:0 0 20px; line-height:1.4; }
-        label { display:block; font-size:.8rem; color:var(--muted); margin-bottom:6px; }
-        input { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#0d1526; color:var(--text); font-size:.95rem; }
+        p.lead { color:var(--muted); font-size:.85rem; margin:0 0 18px; line-height:1.45; }
+        label { display:block; font-size:.8rem; color:var(--muted); margin:12px 0 6px; }
+        input { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:var(--input); color:var(--text); font-size:.95rem; }
         input:focus { outline:2px solid var(--accent); outline-offset:1px; }
-        button { width:100%; margin-top:20px; padding:11px; border:0; border-radius:8px; background:var(--accent); color:#06210f; font-weight:600; font-size:.95rem; cursor:pointer; }
+        button { width:100%; margin-top:20px; padding:11px; border:0; border-radius:8px; background:var(--accent); color:var(--accent-text); font-weight:600; font-size:.95rem; cursor:pointer; }
         button:disabled { opacity:.6; cursor:wait; }
         .error { color:var(--danger); font-size:.85rem; min-height:1.2em; margin-top:12px; }
-        code { background:#0d1526; padding:1px 5px; border-radius:4px; }
+        .switch { margin-top:16px; font-size:.82rem; color:var(--muted); text-align:center; }
+        .switch a { color:var(--accent); cursor:pointer; text-decoration:none; font-weight:600; }
+        .notice { background:var(--info-bg); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-size:.82rem; line-height:1.45; margin-bottom:6px; }
+        code { background:var(--input); padding:1px 5px; border-radius:4px; font-size:.85em; }
+        .hidden { display:none !important; }
+        .hint { font-size:.75rem; color:var(--muted); margin-top:4px; }
     </style>
 </head>
 <body>
-    <form id="f" autocomplete="on">
-        <h1><span>Bots</span>App Dashboard</h1>
-        <p>Enter your API key. It's the <code>API_KEY</code> in <code>.env</code>, or the key printed on first start and saved in <code>data/.api_key</code>.</p>
-        <label for="k">API key</label>
-        <input id="k" type="password" autocomplete="current-password" required maxlength="256">
-        <button id="b" type="submit">Sign in</button>
-        <div class="error" id="e" role="alert"></div>
-    </form>
+    <main class="card">
+        <h1><span>Bots</span>App</h1>
+        <p class="lead" id="lead">Sign in to your workspace.</p>
+
+        <div id="inviteNotice" class="notice hidden"></div>
+
+        <form id="f" autocomplete="on" novalidate>
+            <div id="setupFields" class="hidden">
+                <label for="setupCode">Setup code</label>
+                <input id="setupCode" autocomplete="one-time-code" maxlength="256" spellcheck="false">
+                <div class="hint">Printed in the server console when BotsApp starts. If you are upgrading, your existing <code>API_KEY</code> also works.</div>
+            </div>
+            <div id="nameField" class="hidden">
+                <label for="name">Your name</label>
+                <input id="name" autocomplete="name" maxlength="60">
+            </div>
+            <label for="email">Email</label>
+            <input id="email" type="email" autocomplete="email" required maxlength="254">
+            <label for="password">Password</label>
+            <input id="password" type="password" autocomplete="current-password" required maxlength="200">
+            <div id="pwHint" class="hint hidden">At least 8 characters.</div>
+            <button id="submit" type="submit">Sign in</button>
+            <div class="error" id="err" role="alert"></div>
+        </form>
+
+        <div class="switch" id="switchToSignup"><span id="switchSignupText">New here?</span> <a id="linkSignup">Create an account</a></div>
+        <div class="switch hidden" id="switchToLogin">Already have an account? <a id="linkLogin">Sign in</a></div>
+    </main>
+
     <script>
-        document.getElementById('f').addEventListener('submit', async (ev) => {
+    (function () {
+        const $ = (id) => document.getElementById(id);
+        const params = new URLSearchParams(location.search);
+        const inviteToken = params.get('invite');
+        let mode = 'login';
+        let status = { signupOpen: false, needsSetup: false, authenticated: false };
+        let invite = null;
+
+        async function api(url, body) {
+            const res = await fetch(url, {
+                method: body ? 'POST' : 'GET',
+                credentials: 'same-origin',
+                headers: Object.assign({ 'X-Requested-With': 'XMLHttpRequest' }, body ? { 'Content-Type': 'application/json' } : {}),
+                body: body ? JSON.stringify(body) : undefined
+            });
+            const data = await res.json().catch(() => ({}));
+            return { ok: res.ok, status: res.status, data };
+        }
+
+        function setMode(next) {
+            mode = next;
+            $('err').textContent = '';
+            const isSetup = mode === 'setup', isSignup = mode === 'signup';
+            $('setupFields').classList.toggle('hidden', !isSetup);
+            $('nameField').classList.toggle('hidden', !(isSetup || isSignup));
+            $('pwHint').classList.toggle('hidden', !(isSetup || isSignup));
+            $('password').autocomplete = isSetup || isSignup ? 'new-password' : 'current-password';
+            $('submit').textContent = isSetup ? 'Create admin account' : isSignup ? (invite ? 'Create account & join' : 'Create account') : (invite ? 'Sign in & join' : 'Sign in');
+            $('lead').textContent = isSetup
+                ? 'Welcome! Create the first admin account for this BotsApp server.'
+                : isSignup ? 'Create your BotsApp account.' : 'Sign in to your workspace.';
+
+            const canSignup = !isSetup && (status.signupOpen || invite);
+            $('switchToSignup').classList.toggle('hidden', !(mode === 'login' && canSignup));
+            $('switchToLogin').classList.toggle('hidden', mode !== 'signup');
+            (isSetup ? $('setupCode') : (isSignup ? $('name') : $('email'))).focus();
+        }
+
+        $('linkSignup').onclick = () => setMode('signup');
+        $('linkLogin').onclick = () => setMode('login');
+
+        async function acceptInviteIfAny() {
+            if (!inviteToken) return null;
+            const r = await api(`/api/auth/invites/${encodeURIComponent(inviteToken)}/accept`, {});
+            if (!r.ok) throw new Error(r.data.message || 'Could not accept the invite');
+            return r.data.joined_workspace_id || null;
+        }
+
+        function goToDashboard(workspaceId) {
+            try { if (workspaceId) localStorage.setItem('botsapp-ws', workspaceId); } catch (_) {}
+            location.href = '/';
+        }
+
+        $('f').addEventListener('submit', async (ev) => {
             ev.preventDefault();
-            const b = document.getElementById('b'), e = document.getElementById('e');
-            e.textContent = ''; b.disabled = true;
+            const btn = $('submit');
+            $('err').textContent = '';
+            btn.disabled = true;
+            const email = $('email').value.trim();
+            const password = $('password').value;
+            const name = $('name').value.trim();
             try {
-                const res = await fetch('/api/auth/login', {
-                    method: 'POST', credentials: 'same-origin',
-                    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-                    body: JSON.stringify({ apiKey: document.getElementById('k').value })
-                });
-                if (res.ok) { window.location.href = '/'; return; }
-                const d = await res.json().catch(() => ({}));
-                e.textContent = d.error || 'Sign-in failed';
-            } catch (_) { e.textContent = 'Server unreachable'; }
-            finally { b.disabled = false; }
+                let r;
+                if (mode === 'setup') {
+                    r = await api('/api/auth/setup', { setupCode: $('setupCode').value.trim(), name, email, password });
+                } else if (mode === 'signup') {
+                    r = await api('/api/auth/signup', { name, email, password, inviteToken: inviteToken || undefined });
+                    if (r.ok) return goToDashboard(invite && invite.kind === 'workspace' ? (r.data.workspaces[0] || {}).id : null);
+                } else {
+                    r = await api('/api/auth/login', { email, password });
+                    if (r.ok && inviteToken) return goToDashboard(await acceptInviteIfAny());
+                }
+                if (r.ok) return goToDashboard(null);
+                $('err').textContent = r.data.message || r.data.error || 'Something went wrong';
+            } catch (e) {
+                $('err').textContent = e.message || 'Server unreachable';
+            } finally {
+                btn.disabled = false;
+            }
         });
+
+        (async function init() {
+            try {
+                status = (await api('/api/auth/status')).data;
+            } catch (_) {
+                $('err').textContent = 'Server unreachable';
+                return;
+            }
+
+            if (inviteToken) {
+                const r = await api(`/api/auth/invites/${encodeURIComponent(inviteToken)}`);
+                const box = $('inviteNotice');
+                box.classList.remove('hidden');
+                if (r.ok) {
+                    invite = r.data;
+                    const by = invite.invited_by ? ` ${escapeHtml(invite.invited_by)} invited you` : ' You were invited';
+                    box.innerHTML = invite.kind === 'workspace'
+                        ? `👋${by} to join <b>${escapeHtml(invite.workspace_name)}</b> as <b>${escapeHtml(invite.role)}</b>.`
+                        : `👋${by} to create an account on this BotsApp server.`;
+                    if (invite.email) $('email').value = invite.email;
+                    // Already signed in? Join straight away.
+                    if (status.authenticated && invite.kind === 'workspace') {
+                        try { return goToDashboard(await acceptInviteIfAny()); } catch (e) { $('err').textContent = e.message; }
+                    }
+                } else {
+                    box.textContent = r.data.message || 'This invite link is invalid or has expired.';
+                }
+            } else if (status.authenticated) {
+                return goToDashboard(null);
+            }
+
+            if (status.needsSetup) setMode('setup');
+            else if (invite) setMode('signup');
+            else setMode('login');
+        })();
+
+        function escapeHtml(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' })[c]);
+        }
+    })();
     </script>
 </body>
 </html>

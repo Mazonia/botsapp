@@ -1,7 +1,7 @@
 {
   "name": "botsapp",
-  "version": "2.0.0",
-  "description": "Enterprise Standalone WhatsApp Gateway, API Service & Management Platform",
+  "version": "3.0.0",
+  "description": "Self-hosted multi-user WhatsApp gateway: workspaces, teams, REST API, webhooks and anti-ban sending",
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
@@ -18,7 +18,9 @@
     "whatsapp-web.js",
     "anti-ban",
     "automation",
-    "broadcast"
+    "broadcast",
+    "multi-tenant",
+    "self-hosted"
   ],
   "author": "Mazonia",
   "license": "MIT",
