@@ -1,25 +1,50 @@
-# BotsApp - Self-Hosted Multi-User WhatsApp Gateway and API Platform
+# BotsApp
 
-[![Version](https://img.shields.io/badge/version-3.0.0-emerald.svg)](https://github.com/Mazonia/botsapp)
-[![CI](https://github.com/Mazonia/botsapp/actions/workflows/ci.yml/badge.svg)](https://github.com/Mazonia/botsapp/actions/workflows/ci.yml)
-[![Node.js](https://img.shields.io/badge/Node.js-v20%2B-blue.svg)](https://nodejs.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+A self-hosted WhatsApp gateway and REST API. Install it once on your own computer or server, link one or more WhatsApp numbers, and let your website, CRM or backend send and receive messages through simple JSON calls. Your team signs in on the web to answer chats, run campaigns and set up auto-replies.
 
-BotsApp is a self-hosted WhatsApp gateway, REST API and automation platform that runs in the browser. Install it once on your own computer or server, and your whole team signs in on the web. Each **workspace** links its own WhatsApp number and has its own team, API key, webhooks, chatbot rules and campaigns. Originally built as the communication backbone for GeekByte LMS, it is a standalone service that any website, CRM or backend can talk to.
+## In short
 
----
+- Who it is for: businesses and developers who want WhatsApp in their own systems without per-conversation fees.
+- What you need: Node.js 20 or newer, and a computer or server that stays on.
+- What it costs: nothing to run on your own machine; a server only if you want it online all the time.
+- Where your data goes: nowhere else. Chats, numbers and accounts stay on your install.
+
+## Quick start
+
+```bash
+git clone https://github.com/Mazonia/botsapp.git
+cd botsapp
+npm install
+cp .env.example .env
+npm start
+```
+
+Open http://localhost:3001, enter the setup code printed in the terminal, create the admin account, then link a WhatsApp number by scanning the QR code. Full steps are in [Quickstart](#quickstart).
+
+## Contents
+
+- [About BotsApp](#about-botsapp)
+- [Multi-user workspaces and teams](#multi-user-workspaces-and-teams)
+- [Key features](#key-features)
+- [Security](#security)
+- [Quickstart](#quickstart)
+- [Putting BotsApp on the web](#putting-botsapp-on-the-web-self-hosting)
+- [Upgrading from v2](#upgrading-from-v2-single-user)
+- [Tests](#tests)
+- [API reference](#api-reference-overview)
+- [FAQ](#frequently-asked-questions-faq)
 
 ## About BotsApp
 
 BotsApp connects applications, web platforms and CRMs directly to WhatsApp without per-conversation SaaS pricing. It bridges HTTP REST endpoints and webhooks with WhatsApp Web through an isolated Chromium engine.
 
 ### Why BotsApp Was Created
-- **Independence:** Any backend (Laravel, Django, Express, FastAPI, Go, Spring, or Rails) can talk to WhatsApp through simple JSON requests.
-- **Teams on the web:** Owners, admins and agents share one dashboard in the browser, with roles that decide who can link phones, run campaigns or only answer chats.
-- **Many numbers, one install:** Run several WhatsApp numbers (shops, branches, clients) from one BotsApp server, fully isolated from each other.
-- **Outsource-Friendly:** OpenAPI/Swagger specs, a Postman collection and documentation let contractors build on it without access to your main codebase.
-- **Self-Hosted Privacy:** 100% self-hosted. Your customer data, phone numbers and chat logs never pass through third-party servers, and there is no hosting bill unless you choose a paid server.
-- **Modern Identifier Support:** Works with international phone numbers and WhatsApp @username handles.
+- Independence: Any backend (Laravel, Django, Express, FastAPI, Go, Spring, or Rails) can talk to WhatsApp through simple JSON requests.
+- Teams on the web: Owners, admins and agents share one dashboard in the browser, with roles that decide who can link phones, run campaigns or only answer chats.
+- Many numbers, one install: Run several WhatsApp numbers (shops, branches, clients) from one BotsApp server, fully isolated from each other.
+- Outsource-Friendly: OpenAPI/Swagger specs, a Postman collection and documentation let contractors build on it without access to your main codebase.
+- Self-Hosted Privacy: 100% self-hosted. Your customer data, phone numbers and chat logs never pass through third-party servers, and there is no hosting bill unless you choose a paid server.
+- Modern Identifier Support: Works with international phone numbers and WhatsApp @username handles.
 
 ---
 
@@ -35,9 +60,9 @@ BotsApp connects applications, web platforms and CRMs directly to WhatsApp witho
 | **Server admin** | The person who installed BotsApp (and anyone they promote). Manages users, sign-up and server limits in the **Server Admin** tab. |
 
 How people join:
-1. **First start:** BotsApp prints a one-time **setup code** in the console. Open the dashboard and create the server admin account with it.
-2. **Teammates:** in **Team & Settings**, click **Invite**, pick a role and send the link (WhatsApp, email, anything). They create an account and land in your workspace. No email server is needed.
-3. **New customers or departments:** a server admin creates a **Sign-up invite link** in **Server Admin**. The new user creates an account and their own workspace. Or turn on **Open sign-up** to let anyone who can reach the server register.
+1. First start: BotsApp prints a one-time **setup code** in the console. Open the dashboard and create the server admin account with it.
+2. Teammates: in **Team & Settings**, click **Invite**, pick a role and send the link (WhatsApp, email, anything). They create an account and land in your workspace. No email server is needed.
+3. New customers or departments: a server admin creates a **Sign-up invite link** in **Server Admin**. The new user creates an account and their own workspace. Or turn on **Open sign-up** to let anyone who can reach the server register.
 
 Each linked number runs its own headless Chrome (roughly 300-500 MB of RAM). The server admin decides how many workspaces each user may own. A workspace without a linked phone uses no browser at all, and an unscanned QR code closes its browser after a few minutes.
 
@@ -45,19 +70,19 @@ Each linked number runs its own headless Chrome (roughly 300-500 MB of RAM). The
 
 ## Key Features
 
-- **Phone Numbers and WhatsApp @Usernames Support:**
+- Phone Numbers and WhatsApp @Usernames Support:
   - Full support for traditional international E.164 phone numbers (e.g. `+233...`, `024...`).
   - Native support for WhatsApp's username system (`@username` handles) across all API endpoints, the broadcasting engine, CSV parser and validation tools.
-- **Multi-Format Messaging:**
+- Multi-Format Messaging:
   - Formatted text with markdown support (*bold*, _italic_, ~strike~, ```code```).
   - Rich media attachments: images (JPEG, PNG, WebP), videos (MP4), audio, WhatsApp voice notes (PTT), and documents/PDFs.
   - Interactive WhatsApp polls, GPS location pins, contact cards, emoji reactions and message revoking.
-- **Anti-Ban 2.0 Protection (per workspace):**
+- Anti-Ban 2.0 Protection (per workspace):
   - Serialized FIFO send queue ensuring zero concurrent flood requests.
   - Progressive session warmup delays tailored to session age.
   - Dynamic human typing speed simulation (`chat.sendStateTyping()`).
   - Daily send limit per workspace with automatic midnight resets. The counter is saved to disk, so restarting the server does not reset it.
-- **Web Dashboard:**
+- Web Dashboard:
   - Email/password sign-in, workspace switcher, team management and invite links.
   - Light and Dark mode, tooltips, and a layout that works on phones.
   - Real-time QR code display and phone pairing code support.
@@ -67,14 +92,14 @@ Each linked number runs its own headless Chrome (roughly 300-500 MB of RAM). The
   - Number validation with single checks and bulk CSV batch validation.
   - Rule-based keyword auto-responder chatbot with cooldown protection.
   - Real-time event log over WebSockets (only shows events of your workspace).
-- **Full-Text Message Search and Filtering:**
+- Full-Text Message Search and Filtering:
   - In-chat search with match highlighting, conversation filter chips, and global message search (`GET /api/messages/search`).
-- **Universal Webhooks Engine:**
+- Universal Webhooks Engine:
   - Dispatches inbound messages, delivery receipts (sent, delivered, read) and session lifecycle events.
   - HMAC SHA-256 signing. Every new workspace gets its own signing secret.
   - Automatic retries with backoff for network errors, HTTP 429 and 5xx (`WEBHOOK_MAX_ATTEMPTS`, default 3). Retries carry an `X-BotsApp-Delivery-Attempt` header.
   - Backward compatible with existing GeekByte LMS webhooks.
-- **Developer Tools and SDKs:**
+- Developer Tools and SDKs:
   - Drop-in Laravel / PHP Client (`sdk/BotsAppClient.php`).
   - OpenAPI 3.0 specification (`docs/openapi.json`) and Postman Collection v2.1 (`docs/postman.json`).
   - Docker Compose (with optional automatic HTTPS), PM2, and Windows one-click launchers.
@@ -97,7 +122,7 @@ Each linked number runs its own headless Chrome (roughly 300-500 MB of RAM). The
 
 ### 3. Outgoing Requests
 - Webhook and media URLs must be `http(s)`. Cloud-metadata / link-local addresses (`169.254.x.x`) are always refused, and every redirect is checked.
-- **Allow private-network URLs** (Server Admin) controls whether workspaces may call `localhost` or LAN addresses. It is on by default so local integrations keep working. Turn it off if strangers can sign up.
+- Allow private-network URLs (Server Admin) controls whether workspaces may call `localhost` or LAN addresses. It is on by default so local integrations keep working. Turn it off if strangers can sign up.
 - API callers can no longer make the server read local files: media comes from an upload, an `http(s)` URL or a `data:` URL.
 
 ### 4. WhatsApp Session Credential Protection
@@ -151,14 +176,14 @@ The console prints:
    account with this setup code: 3F9A1C27B04E
 ```
 
-Open **http://localhost:3001**, enter the setup code, your name, email and a password. Then create your first workspace, click **Link WhatsApp** and scan the QR code with WhatsApp (*Settings → Linked devices*).
+Open **http://localhost:3001**, enter the setup code, your name, email and a password. Then create your first workspace, click **Link WhatsApp** and scan the QR code with WhatsApp (*Settings  Linked devices*).
 
 ### 4. Invite your team and connect your apps
 
-- **Team & Settings → Invite** creates a link for a teammate.
-- **Team & Settings → API Key** creates the key your website or CRM sends as `X-Api-Key`.
+- Team & Settings  Invite creates a link for a teammate.
+- Team & Settings  API Key creates the key your website or CRM sends as `X-Api-Key`.
 
-`Ctrl+C` (or `SIGTERM`) shuts down gracefully: every Chromium is closed cleanly so saved WhatsApp sessions are not corrupted. If WhatsApp disconnects, BotsApp reconnects with backoff (5s → 10s → … → 5 min).
+`Ctrl+C` (or `SIGTERM`) shuts down gracefully: every Chromium is closed cleanly so saved WhatsApp sessions are not corrupted. If WhatsApp disconnects, BotsApp reconnects with backoff (5s  10s  …  5 min).
 
 ### Settings
 
